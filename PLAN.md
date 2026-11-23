@@ -98,7 +98,7 @@
 - Phase 8 (layout editor and reporting): **done** — L1 through L9 implemented.
 - Phase 9 (samples, groups, and workspace): **done** — W1 through W10 implemented.
 - Phase 10 (automation, plugins, and integration): **done** — X1 through X5 implemented; the `FEATURES.md` checklist now has no unchecked items.
-- Phase 11 (hardening and release): **in progress** — executable release gates green (`cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets`, `cargo check --all-targets`, `cargo build --all-targets`); remaining R1–R7 items (performance benchmarks, memory verification, fuzzing, compatibility, GUI polish, documentation, final release gates) open; headless batch smoke test not yet satisfiable (no CLI `batch` subcommand exists yet).
+- Phase 11 (hardening and release): **in progress** — executable release gates green (`cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets`, `cargo check --all-targets`, `cargo build --all-targets`); remaining R1–R7 items (performance benchmarks, memory verification, fuzzing, compatibility, GUI polish, documentation, final release gates) open; headless batch smoke test not yet satisfiable (no CLI `batch` subcommand exists yet — only library-side `batch.rs` export modules); `FEATURES.md` (75 parity items + 6 original features, all checked) now exists as the plan's scope source.
 
 All features from [`FEATURES.md`](FEATURES.md) (the six original bugs/features plus the FlowJo 10.10.2 parity items) are implemented and covered by the test suite; every checklist item there is checked.
 

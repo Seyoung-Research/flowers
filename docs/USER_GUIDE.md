@@ -128,12 +128,16 @@ Open **Axis options** in the left sidebar:
     pixel.
   - **Click** a value to type an exact number. Both plain (`250000`) and
     scientific (`2.5e5`, `1e7`) input are accepted.
-- **− / +** buttons: In a detached window, open **Advanced options (X)** or
-  **Advanced options (Y)**: each end of the axis (minimum and maximum) has its own
-  **−** and **+** button, so the minimum and the maximum can be adjusted
-  independently. The zoom buttons still widen/narrow the whole range about its
-  centre, similar to FlowJo. On a log axis the zoom steps are even in decades.
-- **Auto**: Click **Auto** next to an axis to fit it to the data.
+- **− / +** buttons: In a detached window, each axis shows an always-visible
+  **Min** and **Max** row. Every bound has its own **−** and **+** button, so
+  the minimum and the maximum can be adjusted independently (for example, to
+  tighten the window around a population). The buttons move the bound by 5 % of
+  the visible span; on a log axis the step is even in decades. The **Advanced
+  options (X/Y)** dropdown still contains the remaining transforms plus the zoom
+  buttons, which widen/narrow the whole range about its centre, similar to FlowJo.
+- **Auto**: Click **Auto** next to an axis to fit it to the data. Changing the X
+  or Y channel in a detached window also refits both axes automatically, so a
+  channel with a different scale is visible immediately.
 
 Axis tick labels use compact scientific notation for large values (e.g. `7e4`
 instead of `70000`) so they do not collide with the axis title.
@@ -285,10 +289,11 @@ gates show both.
 
 The detached window has the full plotting and gating toolkit:
 
-- X/Y parameter selection
+- X/Y parameter selection — changing a channel refits both axes automatically
 - **Log**, **Linear**, and **Advanced options** per axis. The dropdown holds the
-  remaining transforms plus the range editor, **Auto**, and independent **− / +**
-  buttons for the **minimum** and **maximum** of that axis.
+  remaining transforms and zoom buttons. The range editor and independent
+  **− / +** buttons for the **minimum** and **maximum** sit directly below each
+  axis, so they are always visible without opening the dropdown.
 - Dot colour and gradient
 - Dots / Contour / Histogram view
 - Gate drawing and manipulation on the population

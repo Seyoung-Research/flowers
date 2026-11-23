@@ -18,7 +18,7 @@
 | **Automatic gating** | Convex-hull polygon autogates, histogram gate-on-peaks, Otsu/BifurGate low/high splits, and deterministic k-means cluster gates |
 | **Statistics** | Count, %, mean, median, SD, CV, geometric MFI, min, max, mode, percentiles, robust SD/CV, and CDF per population |
 | **Visualization** | SVG dot plots, 1D histograms, density gradients, and topographic contour views |
-| **Axis control** | Per-axis linear/log scales, editable ranges (scientific-notation display, proportional drag speed, type `1e7`), −/+ zoom buttons, and one-click auto-fit |
+| **Axis control** | Per-axis linear/log scales, editable ranges (scientific-notation display, proportional drag speed, type `1e7`), zoom buttons, independent minimum/maximum steppers in detached windows, and one-click auto-fit |
 | **Axis transforms** | Linear, log, arcsinh, biexponential, logicle, hyperlog, robust log, and Miltenyi transforms with forward/inverse round-trip checks and automatic biexponential width basis |
 | **Expanded statistics** | Mode, percentiles (P5/P10/P50/P90/P95), robust SD/CV, and CDF statistics alongside mean/median/SD/CV/geoMFI/min/max |
 | **Smart default axes** | New files open on FSC-H vs SSC-H (or the best FSC/SSC match) automatically |
@@ -41,6 +41,10 @@
 ## Documentation
 
 See `docs/USER_GUIDE.md` for a complete guide to using the GUI and all of its features.
+
+See [`COMPILING.md`](COMPILING.md) for a step-by-step guide to building the
+macOS `.dmg` and Windows `.msi` installers, including prerequisites, icon
+regeneration, signing notes, and troubleshooting.
 
 ## Known Issues:
 
@@ -98,7 +102,9 @@ A `.dmg` can only be produced on macOS (`hdiutil`) and the `.msi` only on Window
 so `.github/workflows/installers.yml` builds both on GitHub-hosted runners;
 pushing a `v*` tag also attaches the installers to the release. The bundles are
 unsigned, so on macOS open the app once via **right-click → Open** to get past
-Gatekeeper.
+Gatekeeper. The complete local packaging guide, including WiX setup, version
+bumps, icon regeneration, and code-signing notes, is in
+[`COMPILING.md`](COMPILING.md).
 
 App icons live in `icons/` and are generated from `logo.jpeg`:
 
@@ -188,6 +194,7 @@ cargo run -- plot data/D1_WT.fcs live_plot.svg 0 1
 flowers/
 ├── Cargo.toml          # Manifest & dependencies
 ├── README.md           # This file
+├── COMPILING.md        # macOS .dmg / Windows .msi build guide
 ├── LICENSE
 ├── src/
 │   ├── lib.rs          # Library crate root (module exports)

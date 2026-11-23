@@ -2,43 +2,10 @@ use eframe::egui;
 use flowers::gui::FlowersApp;
 use std::path::PathBuf;
 
-/// The project logo, embedded at compile time.
-///
-/// A run-time `std::fs` read of `logo.jpeg` only works from the source tree: a
-/// packaged app (`.app` / `.msi`) does not ship the repository next to the
-/// executable, so the window icon and header mark silently disappeared.
-const LOGO_JPEG: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/logo.jpeg"));
-
-/// Build an egui window icon from the embedded logo.
-///
-/// The image is decoded to straight (unmultiplied) RGBA, converted to the
-/// premultiplied representation egui expects, resized to a multiple of four
-/// pixels per side (an egui requirement), and returned for the native window.
-/// A corrupt or unsupported logo yields `None` rather than aborting startup.
+/// Build the native window icon from the same rounded logo used by the header
+/// and the packaging assets.
 fn logo_icon() -> Option<egui::IconData> {
-    let dyn_img = image::load_from_memory(LOGO_JPEG).ok()?;
-    let img = if !dyn_img.width().is_multiple_of(4) || !dyn_img.height().is_multiple_of(4) {
-        dyn_img
-            .resize(512, 512, image::imageops::FilterType::Lanczos3)
-            .to_rgba8()
-    } else {
-        dyn_img.to_rgba8()
-    };
-    let (w, h) = img.dimensions();
-    let raw: &[u8] = img.as_raw();
-    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-    for px in raw.as_chunks::<4>().0 {
-        let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
-        rgba.push(((r as u16 * a as u16) / 255) as u8);
-        rgba.push(((g as u16 * a as u16) / 255) as u8);
-        rgba.push(((b as u16 * a as u16) / 255) as u8);
-        rgba.push(a);
-    }
-    Some(egui::IconData {
-        rgba,
-        width: w,
-        height: h,
-    })
+    flowers::gui::logo_icon_data()
 }
 
 fn main() -> eframe::Result {

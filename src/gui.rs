@@ -265,16 +265,89 @@ impl ImageLoader for FlowersImageLoader {
 /// icon went missing. Embedding the bytes keeps them available everywhere.
 const LOGO_JPEG: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/logo.jpeg"));
 
+/// Corner radius of the rounded logo, as a fraction of its shorter side.
+///
+/// The source artwork is a square JPEG with an opaque background. Rounding the
+/// alpha channel here means the window icon and the packaged `.icns` / `.ico`
+/// assets get the same modern shape as the in-app brand mark.
+const LOGO_CORNER_RADIUS_FRAC: f32 = 0.18;
+
+/// Applies an anti-aliased rounded-rectangle mask to the logo's alpha channel.
+///
+/// The signed distance is measured from the pixel centre, so the one-pixel band
+/// around the corner is blended instead of producing a jagged edge.
+fn round_logo_corners(img: &mut image::RgbaImage) {
+    let (width, height) = img.dimensions();
+    if width == 0 || height == 0 {
+        return;
+    }
+    let radius = (width.min(height) as f32 * LOGO_CORNER_RADIUS_FRAC).max(1.0);
+    let half_w = width as f32 / 2.0;
+    let half_h = height as f32 / 2.0;
+    // Half-extents of the straight part of the rounded rectangle.
+    let inner_half_w = (half_w - radius).max(0.0);
+    let inner_half_h = (half_h - radius).max(0.0);
+
+    for (x, y, pixel) in img.enumerate_pixels_mut() {
+        let px = x as f32 + 0.5 - half_w;
+        let py = y as f32 + 0.5 - half_h;
+        let qx = px.abs() - inner_half_w;
+        let qy = py.abs() - inner_half_h;
+        // Signed distance to a rounded rectangle: negative inside, positive
+        // outside. The 0.5 px offset centres the anti-aliasing band on the edge.
+        let distance = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius;
+        let coverage = (0.5 - distance).clamp(0.0, 1.0);
+        if coverage < 1.0 {
+            pixel.0[3] = (pixel.0[3] as f32 * coverage).round() as u8;
+        }
+    }
+}
+
 /// Decode the embedded logo, once per process.
-fn logo_rgba() -> Option<&'static image::RgbaImage> {
+///
+/// The returned image already has rounded, transparent corners so every caller
+/// (header mark, native window icon, generated packaging icons) uses the same
+/// artwork.
+pub fn logo_rgba() -> Option<&'static image::RgbaImage> {
     static CACHE: std::sync::OnceLock<Option<image::RgbaImage>> = std::sync::OnceLock::new();
     CACHE
         .get_or_init(|| {
-            image::load_from_memory(LOGO_JPEG)
-                .ok()
-                .map(|img| img.to_rgba8())
+            image::load_from_memory(LOGO_JPEG).ok().map(|img| {
+                let mut img = img.to_rgba8();
+                round_logo_corners(&mut img);
+                img
+            })
         })
         .as_ref()
+}
+
+/// Build an egui window icon from the rounded embedded logo.
+///
+/// egui requires icon dimensions to be multiples of four, so the square source
+/// is resized on demand. Pixels are converted to egui's premultiplied RGBA
+/// representation. A corrupt or unsupported logo yields `None` rather than
+/// aborting startup.
+pub fn logo_icon_data() -> Option<egui::IconData> {
+    let logo = logo_rgba()?;
+    let img = if !logo.width().is_multiple_of(4) || !logo.height().is_multiple_of(4) {
+        image::imageops::resize(logo, 512, 512, image::imageops::FilterType::Lanczos3)
+    } else {
+        logo.clone()
+    };
+    let (w, h) = img.dimensions();
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for px in img.as_raw().as_chunks::<4>().0 {
+        let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
+        rgba.push(((r as u16 * a as u16) / 255) as u8);
+        rgba.push(((g as u16 * a as u16) / 255) as u8);
+        rgba.push(((b as u16 * a as u16) / 255) as u8);
+        rgba.push(a);
+    }
+    Some(egui::IconData {
+        rgba,
+        width: w,
+        height: h,
+    })
 }
 
 /// Cached PNG encoding of the project logo, used by the header brand mark.
@@ -2095,7 +2168,9 @@ fn show_plot(ui: &mut egui::Ui, id: &str, cfg: &PlotCfg, inter: &mut PlotInterac
         ""
     };
     Plot::new(id)
-        .view_aspect(1.0)
+        // Fill the rectangle the caller reserved. A fixed 1:1 aspect made the
+        // plot shorter than a wide central/detached panel, leaving large empty
+        // bands on both sides that read as black space.
         .width(avail.width())
         .height(avail.height())
         .allow_boxed_zoom(false)
@@ -3289,24 +3364,53 @@ fn zoom_axis_range(range: &mut (f64, f64), scale: &AxisScale, factor: f64) {
     *range = (center - half.abs(), center + half.abs());
 }
 
-/// Moves a single axis bound (minimum or maximum) by a relative step. Used by
-/// the − / + buttons that sit beside each axis number so the minimum and the
-/// maximum can be adjusted independently of each other.
-fn adjust_axis_bound(range: &mut (f64, f64), scale: &AxisScale, is_min: bool, factor: f64) {
+/// Moves a single axis bound (minimum or maximum) by a step expressed as a
+/// fraction of the current transformed span. Used by the − / + buttons that sit
+/// beside each axis number so the minimum and the maximum can be adjusted
+/// independently of each other.
+///
+/// `step_fraction > 0.0` raises the bound, `< 0.0` lowers it. Working in
+/// transformed space makes the step size even on log axes, and an additive
+/// span-based delta keeps the buttons useful when a bound is exactly zero (a
+/// relative `value * factor` step can never move zero).
+fn adjust_axis_bound(range: &mut (f64, f64), scale: &AxisScale, is_min: bool, step_fraction: f64) {
     let (a, b) = *range;
-    if !a.is_finite() || !b.is_finite() || factor <= 0.0 {
+    if !a.is_finite() || !b.is_finite() || !step_fraction.is_finite() || step_fraction == 0.0 {
         return;
     }
-    let factor = factor.clamp(0.01, 100.0);
-    let (next_a, next_b) = if is_min {
-        (a * factor, b)
-    } else {
-        (a, b * factor)
+    // Use transformed coordinates when both ends have a valid transform (log
+    // and the other non-linear axes); otherwise step in raw data coordinates.
+    let (lo, hi, transformed) = match (scale.transform(a), scale.transform(b)) {
+        (Some(ta), Some(tb)) if !scale.is_linear() => (ta, tb, true),
+        _ => (a, b, false),
     };
-    if next_a > next_b || (scale.positive_only() && next_a <= 0.0) {
+    let span = hi - lo;
+    if !span.is_finite() || span.abs() < f64::EPSILON {
         return;
     }
-    *range = (next_a, next_b);
+    // Cap a single click at 90 % of the span so the bounds cannot jump past
+    // each other (or collapse to a degenerate range).
+    let step = span.abs() * step_fraction.clamp(-0.9, 0.9);
+    let target = if is_min { lo + step } else { hi + step };
+    if is_min && target >= hi {
+        return;
+    }
+    if !is_min && target <= lo {
+        return;
+    }
+    let value = if transformed {
+        scale.inverse(target)
+    } else {
+        target
+    };
+    if !value.is_finite() || (scale.positive_only() && value <= 0.0) {
+        return;
+    }
+    let next = if is_min { (value, b) } else { (a, value) };
+    if next.0 >= next.1 {
+        return;
+    }
+    *range = next;
 }
 
 /// What a detached-window axis row asked the caller to do.
@@ -3323,11 +3427,11 @@ enum AxisAction {
 
 /// One axis row of a detached population window.
 ///
-/// The detached window is short on vertical space, so each axis exposes exactly
-/// three controls: **Log**, **Linear** and an **Advanced options** dropdown. The
-/// dropdown holds everything else the axis offers — the remaining transforms
-/// (arcsinh, biexponential, logicle, hyperlog, robust log, Miltenyi, lookup) plus
-/// the range editor and the zoom buttons, which used to be printed inline.
+/// Each axis exposes its primary transforms (**Log**, **Linear**) and an
+/// **Advanced options** dropdown for the remaining transform types. The
+/// minimum and maximum are always visible below the transform row, each with
+/// independent **−** / **+** buttons and an editable number, so a range can be
+/// nudged manually without opening a menu.
 fn popout_axis_row(
     ui: &mut egui::Ui,
     p: Palette,
@@ -3344,7 +3448,7 @@ fn popout_axis_row(
         st.y_scale.clone()
     };
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(
             egui::RichText::new(format!("{axis} axis:"))
                 .small()
@@ -3380,60 +3484,13 @@ fn popout_axis_row(
             }
 
             ui.separator();
-            ui.label(egui::RichText::new("Range").small().color(p.muted));
-            let range = if axis_x {
-                &mut st.x_range
-            } else {
-                &mut st.y_range
-            };
-            let span = (range.1 - range.0).abs().max(1.0);
+            ui.label(egui::RichText::new("Zoom both ends").small().color(p.muted));
             ui.horizontal(|ui| {
-                ui.add(range_drag_value(&mut range.0, span));
-                ui.label("to");
-                ui.add(range_drag_value(&mut range.1, span));
-            });
-            // Independent − / + nudges for each end of the axis. These move
-            // only the minimum or only the maximum, unlike the zoom buttons
-            // below which move both ends around the centre.
-            ui.label(
-                egui::RichText::new("Adjust min / max")
-                    .small()
-                    .color(p.muted),
-            );
-            ui.horizontal(|ui| {
-                ui.label("Min");
-                if ui
-                    .small_button("−")
-                    .on_hover_text(format!("Lower the {axis} minimum"))
-                    .clicked()
-                {
-                    adjust_axis_bound(range, &scale, true, 0.9);
-                }
-                if ui
-                    .small_button("+")
-                    .on_hover_text(format!("Raise the {axis} minimum"))
-                    .clicked()
-                {
-                    adjust_axis_bound(range, &scale, true, 1.1);
-                }
-                ui.add_space(10.0);
-                ui.label("Max");
-                if ui
-                    .small_button("−")
-                    .on_hover_text(format!("Lower the {axis} maximum"))
-                    .clicked()
-                {
-                    adjust_axis_bound(range, &scale, false, 0.9);
-                }
-                if ui
-                    .small_button("+")
-                    .on_hover_text(format!("Raise the {axis} maximum"))
-                    .clicked()
-                {
-                    adjust_axis_bound(range, &scale, false, 1.1);
-                }
-            });
-            ui.horizontal(|ui| {
+                let range = if axis_x {
+                    &mut st.x_range
+                } else {
+                    &mut st.y_range
+                };
                 if ui
                     .small_button("−")
                     .on_hover_text(format!("Zoom {axis} out"))
@@ -3457,6 +3514,62 @@ fn popout_axis_row(
                 }
             });
         });
+    });
+
+    // Always-visible min / max editor. The − / + buttons move only one bound,
+    // unlike the zoom controls above which move both ends around the centre.
+    ui.horizontal_wrapped(|ui| {
+        let range = if axis_x {
+            &mut st.x_range
+        } else {
+            &mut st.y_range
+        };
+        let span = (range.1 - range.0).abs().max(1.0);
+        let row_height = ui.spacing().interact_size.y;
+
+        ui.label(egui::RichText::new("Min").small().color(p.muted));
+        if ui
+            .small_button("−")
+            .on_hover_text(format!("Lower the {axis} minimum"))
+            .clicked()
+        {
+            adjust_axis_bound(range, &scale, true, -0.05);
+        }
+        ui.add_sized([72.0, row_height], range_drag_value(&mut range.0, span));
+        if ui
+            .small_button("+")
+            .on_hover_text(format!("Raise the {axis} minimum"))
+            .clicked()
+        {
+            adjust_axis_bound(range, &scale, true, 0.05);
+        }
+
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("Max").small().color(p.muted));
+        if ui
+            .small_button("−")
+            .on_hover_text(format!("Lower the {axis} maximum"))
+            .clicked()
+        {
+            adjust_axis_bound(range, &scale, false, -0.05);
+        }
+        ui.add_sized([72.0, row_height], range_drag_value(&mut range.1, span));
+        if ui
+            .small_button("+")
+            .on_hover_text(format!("Raise the {axis} maximum"))
+            .clicked()
+        {
+            adjust_axis_bound(range, &scale, false, 0.05);
+        }
+
+        ui.add_space(8.0);
+        if ui
+            .small_button("Auto")
+            .on_hover_text("Fit the range to the events again")
+            .clicked()
+        {
+            action = AxisAction::AutoRange;
+        }
     });
 
     if axis_x {
@@ -5991,6 +6104,21 @@ impl FlowersApp {
         st.y_range = bounds_for(&ys, &st.y_scale);
     }
 
+    /// Change one axis channel in a detached window and refit both ranges.
+    ///
+    /// Channels can differ by orders of magnitude (for example FSC vs. a
+    /// fluorescence marker). Keeping the previous ranges made the new
+    /// population draw outside the visible area, which looked like a black
+    /// plot until **Auto range** was clicked.
+    fn set_popout_param(&mut self, st: &mut PopoutState, x_axis: bool, param: Option<usize>) {
+        if x_axis {
+            st.x_param = param;
+        } else {
+            st.y_param = param;
+        }
+        self.popout_auto_range(st);
+    }
+
     /// Points of a population for an explicit parameter pair.
     fn population_points_xy(&self, gate_idx: usize, x: usize, y: usize) -> Vec<[f64; 2]> {
         let Some(fcs) = self.current_fcs() else {
@@ -6098,7 +6226,7 @@ impl FlowersApp {
             }
         });
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let xt = st
                 .x_param
                 .and_then(|i| names.get(i).cloned())
@@ -6108,23 +6236,27 @@ impl FlowersApp {
                 .on_hover_text("Previous X parameter (Alt+Left)")
                 .clicked()
             {
-                st.x_param = cycle_param(st.x_param, names.len(), -1);
-                self.popout_auto_range(st);
+                let next = cycle_param(st.x_param, names.len(), -1);
+                self.set_popout_param(st, true, next);
             }
+            let mut x_selection = st.x_param;
             egui::ComboBox::new(("popout_x", idx), "X")
                 .selected_text(xt)
                 .show_ui(ui, |ui| {
                     for (i, name) in names.iter().enumerate() {
-                        ui.selectable_value(&mut st.x_param, Some(i), name.clone());
+                        ui.selectable_value(&mut x_selection, Some(i), name.clone());
                     }
                 });
+            if x_selection != st.x_param {
+                self.set_popout_param(st, true, x_selection);
+            }
             if ui
                 .small_button("▶")
                 .on_hover_text("Next X parameter (Alt+Right)")
                 .clicked()
             {
-                st.x_param = cycle_param(st.x_param, names.len(), 1);
-                self.popout_auto_range(st);
+                let next = cycle_param(st.x_param, names.len(), 1);
+                self.set_popout_param(st, true, next);
             }
             let yt = st
                 .y_param
@@ -6135,23 +6267,27 @@ impl FlowersApp {
                 .on_hover_text("Previous Y parameter (Alt+Down)")
                 .clicked()
             {
-                st.y_param = cycle_param(st.y_param, names.len(), -1);
-                self.popout_auto_range(st);
+                let next = cycle_param(st.y_param, names.len(), -1);
+                self.set_popout_param(st, false, next);
             }
+            let mut y_selection = st.y_param;
             egui::ComboBox::new(("popout_y", idx), "Y")
                 .selected_text(yt)
                 .show_ui(ui, |ui| {
                     for (i, name) in names.iter().enumerate() {
-                        ui.selectable_value(&mut st.y_param, Some(i), name.clone());
+                        ui.selectable_value(&mut y_selection, Some(i), name.clone());
                     }
                 });
+            if y_selection != st.y_param {
+                self.set_popout_param(st, false, y_selection);
+            }
             if ui
                 .small_button("▶")
                 .on_hover_text("Next Y parameter (Alt+Up)")
                 .clicked()
             {
-                st.y_param = cycle_param(st.y_param, names.len(), 1);
-                self.popout_auto_range(st);
+                let next = cycle_param(st.y_param, names.len(), 1);
+                self.set_popout_param(st, false, next);
             }
             if secondary_button(ui, p, "Auto range").clicked() {
                 self.popout_auto_range(st);
@@ -6163,9 +6299,10 @@ impl FlowersApp {
             );
         });
 
-        // Axis controls: three buttons per axis (Log / Linear / Advanced
-        // options). The dropdown holds the remaining transforms plus the range
-        // and zoom tools, which keeps the plot area large in this window.
+        // Axis controls: Log / Linear / Advanced transforms plus an always-visible
+        // min/max range editor for each axis. Keeping the range controls inline
+        // makes manual − / + adjustments discoverable while the dropdown holds
+        // the less common transforms and whole-range zoom buttons.
         let x_action = popout_axis_row(ui, p, st, true);
         let y_action = popout_axis_row(ui, p, st, false);
         if x_action != AxisAction::None || y_action != AxisAction::None {
@@ -8013,7 +8150,7 @@ fn gate_tree_ui(
         // clicking the plot until the user selects it explicitly.
         let covered = children[node].iter().any(|&c| c > node);
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add_space((depth as f32) * 12.0);
             let swatch = egui::Frame::none()
                 .fill(gate.color)
@@ -8908,7 +9045,12 @@ impl FlowersApp {
             .show(ctx, |ui| {
                 // The sidebar can grow past the window (many samples / gates /
                 // options), so keep it scrollable instead of clipping content.
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                // `auto_shrink` disabled keeps the panel's reported width equal
+                // to its pinned 260 px even when a long sample/gate row would
+                // otherwise make the frame wider and squeeze the central plot.
+                egui::ScrollArea::both()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
                     // --- Samples card ---
                     card_frame(p).show(ui, |ui| {
                         card_head(ui, p, "Samples", |ui| {
@@ -9123,17 +9265,17 @@ impl FlowersApp {
                                 let span = (self.x_range.1 - self.x_range.0).abs().max(1.0);
                                 ui.add(range_drag_value(&mut self.x_range.0, span));
                                 if ui.small_button("−").on_hover_text("Decrease X minimum").clicked() {
-                                    adjust_axis_bound(&mut self.x_range, &self.x_scale, true, 0.8);
+                                    adjust_axis_bound(&mut self.x_range, &self.x_scale, true, -0.05);
                                 }
                                 if ui.small_button("+").on_hover_text("Increase X minimum").clicked() {
-                                    adjust_axis_bound(&mut self.x_range, &self.x_scale, true, 1.25);
+                                    adjust_axis_bound(&mut self.x_range, &self.x_scale, true, 0.05);
                                 }
                                 ui.add(range_drag_value(&mut self.x_range.1, span));
                                 if ui.small_button("−").on_hover_text("Decrease X maximum").clicked() {
-                                    adjust_axis_bound(&mut self.x_range, &self.x_scale, false, 0.8);
+                                    adjust_axis_bound(&mut self.x_range, &self.x_scale, false, -0.05);
                                 }
                                 if ui.small_button("+").on_hover_text("Increase X maximum").clicked() {
-                                    adjust_axis_bound(&mut self.x_range, &self.x_scale, false, 1.25);
+                                    adjust_axis_bound(&mut self.x_range, &self.x_scale, false, 0.05);
                                 }
                                 if ui.small_button("−").on_hover_text("Zoom X out").clicked() {
                                     zoom_axis_range(&mut self.x_range, &self.x_scale, 1.25);
@@ -9168,17 +9310,17 @@ impl FlowersApp {
                                 let span = (self.y_range.1 - self.y_range.0).abs().max(1.0);
                                 ui.add(range_drag_value(&mut self.y_range.0, span));
                                 if ui.small_button("−").on_hover_text("Decrease Y minimum").clicked() {
-                                    adjust_axis_bound(&mut self.y_range, &self.y_scale, true, 0.8);
+                                    adjust_axis_bound(&mut self.y_range, &self.y_scale, true, -0.05);
                                 }
                                 if ui.small_button("+").on_hover_text("Increase Y minimum").clicked() {
-                                    adjust_axis_bound(&mut self.y_range, &self.y_scale, true, 1.25);
+                                    adjust_axis_bound(&mut self.y_range, &self.y_scale, true, 0.05);
                                 }
                                 ui.add(range_drag_value(&mut self.y_range.1, span));
                                 if ui.small_button("−").on_hover_text("Decrease Y maximum").clicked() {
-                                    adjust_axis_bound(&mut self.y_range, &self.y_scale, false, 0.8);
+                                    adjust_axis_bound(&mut self.y_range, &self.y_scale, false, -0.05);
                                 }
                                 if ui.small_button("+").on_hover_text("Increase Y maximum").clicked() {
-                                    adjust_axis_bound(&mut self.y_range, &self.y_scale, false, 1.25);
+                                    adjust_axis_bound(&mut self.y_range, &self.y_scale, false, 0.05);
                                 }
                                 if ui.small_button("−").on_hover_text("Zoom Y out").clicked() {
                                     zoom_axis_range(&mut self.y_range, &self.y_scale, 1.25);
@@ -9581,9 +9723,17 @@ impl FlowersApp {
             // from the window edges as every other card.
             .frame(panel_frame(p))
             .show(ctx, |ui| {
-                let sel = self.selected_gate;
-                card_frame(p).show(ui, |ui| {
-                    card_head(ui, p, "Gate editor", |_| {});
+                // The editor grows when a gate is selected (numeric editors and
+                // transform buttons). Keep that content inside a scroll area
+                // with a fixed panel height; otherwise the bottom panel's
+                // reported content rect can change size from frame to frame
+                // while the central plot shrinks and leaves black bands.
+                egui::ScrollArea::both()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let sel = self.selected_gate;
+                        card_frame(p).show(ui, |ui| {
+                            card_head(ui, p, "Gate editor", |_| {});
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new("Selected gate:")
@@ -9944,6 +10094,7 @@ impl FlowersApp {
                         }
                     });
                 });
+                    });
             });
 
         // ----- Right panel: population card + cross-sample summary -----
@@ -9956,172 +10107,198 @@ impl FlowersApp {
             // distance from the window edges as every other card.
             .frame(panel_frame(p))
             .show(ctx, |ui| {
-                // --- Population card ---
-                card_frame(p).show(ui, |ui| {
-                    let sel = self.selected_gate;
-                    let total = self.current_fcs().map(|f| f.event_count).unwrap_or(0);
-                    let counts: Vec<usize> = self.pop_indices.iter().map(|v| v.len()).collect();
+                // Keep the cross-sample table inside the pinned-width panel.
+                // Without a scroll area a long sample/gate list silently
+                // stretches the panel content and competes with the plot for
+                // space.
+                egui::ScrollArea::both()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // --- Population card ---
+                        card_frame(p).show(ui, |ui| {
+                            let sel = self.selected_gate;
+                            let total = self.current_fcs().map(|f| f.event_count).unwrap_or(0);
+                            let counts: Vec<usize> =
+                                self.pop_indices.iter().map(|v| v.len()).collect();
 
-                    let (title, subtitle, count, pct_parent, pct_total) = match sel {
-                        Some(i) if i < self.gates.len() => {
-                            let gate = &self.gates[i];
-                            let parent_count = gate
-                                .parent
-                                .and_then(|p| counts.get(p).copied())
-                                .unwrap_or(total);
-                            let c = counts.get(i).copied().unwrap_or(0);
-                            let pcts = gate_percentages(c, Some(parent_count), total);
-                            (
-                                gate.name.clone(),
-                                gate.parent
-                                    .map(|p| self.gates[p].name.clone())
-                                    .unwrap_or_else(|| "(root)".to_string()),
-                                c,
-                                pcts.of_parent.unwrap_or(0.0),
-                                pcts.of_total,
-                            )
-                        }
-                        _ => {
-                            let c = if sel.is_none() { total } else { 0 };
-                            (
-                                "All events".to_string(),
-                                "Ungated population".to_string(),
-                                c,
-                                100.0,
-                                100.0,
-                            )
-                        }
-                    };
-
-                    card_head(ui, p, "Population", |ui| {
-                        ui.label(
-                            egui::RichText::new(if sel.is_some() { "selected" } else { "root" })
-                                .small()
-                                .color(p.muted),
-                        );
-                    });
-                    section_label(ui, p, &subtitle);
-                    ui.add_space(6.0);
-
-                    ui.label(egui::RichText::new(&title).strong().color(p.ink));
-                    ui.add_space(6.0);
-
-                    // Metric strip: Events / % parent / % total.
-                    ui.horizontal(|ui| {
-                        metric_cell(ui, p, "Events", &format!("{count}"));
-                        ui.add_space(8.0);
-                        metric_cell(ui, p, "% parent", &format!("{pct_parent:.1}"));
-                        ui.add_space(8.0);
-                        metric_cell(ui, p, "% total", &format!("{pct_total:.1}"));
-                    });
-                    ui.add_space(8.0);
-
-                    // Gate settings.
-                    if let Some(i) = sel {
-                        if i < self.gates.len() {
-                            ui.label(egui::RichText::new("Gate settings").small().color(p.muted));
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.label("Name:");
-                                ui.text_edit_singleline(&mut self.name_edit);
-                                if ui.button("Rename").clicked() {
-                                    self.gates[i].name = self.name_edit.clone();
+                            let (title, subtitle, count, pct_parent, pct_total) = match sel {
+                                Some(i) if i < self.gates.len() => {
+                                    let gate = &self.gates[i];
+                                    let parent_count = gate
+                                        .parent
+                                        .and_then(|p| counts.get(p).copied())
+                                        .unwrap_or(total);
+                                    let c = counts.get(i).copied().unwrap_or(0);
+                                    let pcts = gate_percentages(c, Some(parent_count), total);
+                                    (
+                                        gate.name.clone(),
+                                        gate.parent
+                                            .map(|p| self.gates[p].name.clone())
+                                            .unwrap_or_else(|| "(root)".to_string()),
+                                        c,
+                                        pcts.of_parent.unwrap_or(0.0),
+                                        pcts.of_total,
+                                    )
                                 }
+                                _ => {
+                                    let c = if sel.is_none() { total } else { 0 };
+                                    (
+                                        "All events".to_string(),
+                                        "Ungated population".to_string(),
+                                        c,
+                                        100.0,
+                                        100.0,
+                                    )
+                                }
+                            };
+
+                            card_head(ui, p, "Population", |ui| {
+                                ui.label(
+                                    egui::RichText::new(if sel.is_some() {
+                                        "selected"
+                                    } else {
+                                        "root"
+                                    })
+                                    .small()
+                                    .color(p.muted),
+                                );
                             });
-                            ui.add_space(4.0);
+                            section_label(ui, p, &subtitle);
+                            ui.add_space(6.0);
+
+                            ui.label(egui::RichText::new(&title).strong().color(p.ink));
+                            ui.add_space(6.0);
+
+                            // Metric strip: Events / % parent / % total.
                             ui.horizontal(|ui| {
-                                // visibility isn't stored per-gate in flowers.
-                                let _gate = &self.gates[i];
-                                let _visible = true;
-                                if ui.button("Open detached window").clicked() {
-                                    self.open_popout(i);
-                                }
-                                if ui.button("Delete").clicked() {
-                                    self.remove_gate(i);
-                                }
+                                metric_cell(ui, p, "Events", &format!("{count}"));
+                                ui.add_space(8.0);
+                                metric_cell(ui, p, "% parent", &format!("{pct_parent:.1}"));
+                                ui.add_space(8.0);
+                                metric_cell(ui, p, "% total", &format!("{pct_total:.1}"));
                             });
-                        }
-                    } else {
-                        ui.label(
-                            egui::RichText::new("Select a population to view its settings.")
-                                .color(p.muted)
-                                .small(),
-                        );
-                    }
-                });
+                            ui.add_space(8.0);
 
-                ui.add_space(12.0);
-
-                // --- Populations across samples ---
-                card_frame(p).show(ui, |ui| {
-                    card_head(ui, p, "Cross-samples", |_| {});
-                    section_label(ui, p, "Counts per enabled sample");
-                    ui.add_space(6.0);
-
-                    if self.samples.is_empty() || self.gates.is_empty() {
-                        ui.label(
-                            egui::RichText::new("Load samples and create gates.")
-                                .color(p.muted)
-                                .small(),
-                        );
-                    } else {
-                        egui::Grid::new("cross_sample")
-                            .num_columns(5)
-                            .spacing([8.0, 4.0])
-                            .striped(true)
-                            .show(ui, |ui| {
-                                for heading in ["Sample", "Pop", "Count", "% total", "% parent"] {
+                            // Gate settings.
+                            if let Some(i) = sel {
+                                if i < self.gates.len() {
                                     ui.label(
-                                        egui::RichText::new(heading)
-                                            .small()
-                                            .strong()
-                                            .color(p.muted),
+                                        egui::RichText::new("Gate settings").small().color(p.muted),
                                     );
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label("Name:");
+                                        ui.text_edit_singleline(&mut self.name_edit);
+                                        if ui.button("Rename").clicked() {
+                                            self.gates[i].name = self.name_edit.clone();
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        // visibility isn't stored per-gate in flowers.
+                                        let _gate = &self.gates[i];
+                                        let _visible = true;
+                                        if ui.button("Open detached window").clicked() {
+                                            self.open_popout(i);
+                                        }
+                                        if ui.button("Delete").clicked() {
+                                            self.remove_gate(i);
+                                        }
+                                    });
                                 }
-                                ui.end_row();
-                                for (sample_idx, sample) in self.samples.iter().enumerate() {
-                                    let pops = compute_gate_populations(
-                                        &sample.fcs.data,
-                                        &self.gates,
-                                        Some(sample_idx),
-                                        sample.apply_gates,
-                                    );
-                                    for (i, gate) in self.gates.iter().enumerate() {
-                                        let c = pops.get(i).map(|v| v.len()).unwrap_or(0);
-                                        let parent_count =
-                                            gate.parent.and_then(|p| pops.get(p).map(|v| v.len()));
-                                        let pcts = gate_percentages(
-                                            c,
-                                            parent_count,
-                                            sample.fcs.event_count,
-                                        );
-                                        let parent_pct = pcts
-                                            .of_parent
-                                            .map(|v| format!("{v:.1}%"))
-                                            .unwrap_or_else(|| "—".to_string());
-                                        ui.label(egui::RichText::new(&sample.id).small());
-                                        ui.label(egui::RichText::new(&gate.name).small());
-                                        ui.label(egui::RichText::new(format!("{c}")).small());
-                                        ui.label(
-                                            egui::RichText::new(format!("{:.1}%", pcts.of_total))
-                                                .small(),
-                                        );
-                                        ui.label(egui::RichText::new(parent_pct).small());
+                            } else {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Select a population to view its settings.",
+                                    )
+                                    .color(p.muted)
+                                    .small(),
+                                );
+                            }
+                        });
+
+                        ui.add_space(12.0);
+
+                        // --- Populations across samples ---
+                        card_frame(p).show(ui, |ui| {
+                            card_head(ui, p, "Cross-samples", |_| {});
+                            section_label(ui, p, "Counts per enabled sample");
+                            ui.add_space(6.0);
+
+                            if self.samples.is_empty() || self.gates.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("Load samples and create gates.")
+                                        .color(p.muted)
+                                        .small(),
+                                );
+                            } else {
+                                egui::Grid::new("cross_sample")
+                                    .num_columns(5)
+                                    .spacing([8.0, 4.0])
+                                    .striped(true)
+                                    .show(ui, |ui| {
+                                        for heading in
+                                            ["Sample", "Pop", "Count", "% total", "% parent"]
+                                        {
+                                            ui.label(
+                                                egui::RichText::new(heading)
+                                                    .small()
+                                                    .strong()
+                                                    .color(p.muted),
+                                            );
+                                        }
                                         ui.end_row();
-                                    }
-                                }
-                            });
-                    }
-                    ui.add_space(6.0);
-                    if ui.button("Export CSV…").clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .add_filter("CSV", &["csv"])
-                            .set_file_name("populations.csv")
-                            .save_file()
-                    {
-                        self.export_csv(&path);
-                    }
-                });
+                                        for (sample_idx, sample) in self.samples.iter().enumerate()
+                                        {
+                                            let pops = compute_gate_populations(
+                                                &sample.fcs.data,
+                                                &self.gates,
+                                                Some(sample_idx),
+                                                sample.apply_gates,
+                                            );
+                                            for (i, gate) in self.gates.iter().enumerate() {
+                                                let c = pops.get(i).map(|v| v.len()).unwrap_or(0);
+                                                let parent_count = gate
+                                                    .parent
+                                                    .and_then(|p| pops.get(p).map(|v| v.len()));
+                                                let pcts = gate_percentages(
+                                                    c,
+                                                    parent_count,
+                                                    sample.fcs.event_count,
+                                                );
+                                                let parent_pct = pcts
+                                                    .of_parent
+                                                    .map(|v| format!("{v:.1}%"))
+                                                    .unwrap_or_else(|| "—".to_string());
+                                                ui.label(egui::RichText::new(&sample.id).small());
+                                                ui.label(egui::RichText::new(&gate.name).small());
+                                                ui.label(
+                                                    egui::RichText::new(format!("{c}")).small(),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{:.1}%",
+                                                        pcts.of_total
+                                                    ))
+                                                    .small(),
+                                                );
+                                                ui.label(egui::RichText::new(parent_pct).small());
+                                                ui.end_row();
+                                            }
+                                        }
+                                    });
+                            }
+                            ui.add_space(6.0);
+                            if ui.button("Export CSV…").clicked()
+                                && let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("CSV", &["csv"])
+                                    .set_file_name("populations.csv")
+                                    .save_file()
+                            {
+                                self.export_csv(&path);
+                            }
+                        });
+                    });
             });
 
         /// A single metric cell: small caps label + value.
@@ -10143,6 +10320,10 @@ impl FlowersApp {
         egui::CentralPanel::default()
             .frame(panel_frame(p))
             .show(ctx, |ui| {
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(egui::Id::new("central_panel_rect"), ui.max_rect());
+                });
                 if self.current_fcs().is_none() {
                     card_frame(p).show(ui, |ui| {
                         ui.vertical_centered(|ui| {
@@ -10957,28 +11138,112 @@ mod tests {
 
     #[test]
     fn axis_bound_steppers_adjust_min_and_max_independently() {
-        let mut range = (0.0, 10.0);
-        // Stepping the minimum does not move the maximum.
-        adjust_axis_bound(&mut range, &AxisScale::Linear, true, 0.8);
-        assert_eq!(range, (0.0, 10.0));
-        adjust_axis_bound(&mut range, &AxisScale::Linear, true, 1.25);
-        assert!((range.0 - 0.0).abs() < 1e-9);
+        // A 5 % additive step works even when the bound is exactly zero.
+        let mut min_range = (0.0, 10.0);
+        adjust_axis_bound(&mut min_range, &AxisScale::Linear, true, -0.05);
+        assert!((min_range.0 - -0.5).abs() < 1e-9);
+        assert_eq!(min_range.1, 10.0);
+
+        let mut min_range = (0.0, 10.0);
+        adjust_axis_bound(&mut min_range, &AxisScale::Linear, true, 0.05);
+        assert!((min_range.0 - 0.5).abs() < 1e-9);
+        assert_eq!(min_range.1, 10.0);
+
         // Stepping the maximum does not move the minimum.
-        adjust_axis_bound(&mut range, &AxisScale::Linear, false, 0.8);
-        assert!((range.1 - 8.0).abs() < 1e-9);
-        adjust_axis_bound(&mut range, &AxisScale::Linear, false, 1.25);
-        assert!((range.1 - 10.0).abs() < 1e-9);
+        let mut max_range = (0.0, 10.0);
+        adjust_axis_bound(&mut max_range, &AxisScale::Linear, false, -0.05);
+        assert_eq!(max_range.0, 0.0);
+        assert!((max_range.1 - 9.5).abs() < 1e-9);
 
-        // The bounds must never cross.
+        let mut max_range = (0.0, 10.0);
+        adjust_axis_bound(&mut max_range, &AxisScale::Linear, false, 0.05);
+        assert_eq!(max_range.0, 0.0);
+        assert!((max_range.1 - 10.5).abs() < 1e-9);
+
+        // A large step is capped and may never move a bound past its partner.
         let mut crossed = (2.0, 3.0);
-        adjust_axis_bound(&mut crossed, &AxisScale::Linear, true, 2.0);
-        assert_eq!(crossed, (2.0, 3.0));
+        adjust_axis_bound(&mut crossed, &AxisScale::Linear, true, 100.0);
+        assert!(crossed.0 < crossed.1, "bounds must not cross: {crossed:?}");
+        assert!((crossed.0 - 2.9).abs() < 1e-9);
 
-        // Non-finite input is ignored.
+        // On a log axis the step is even in decades, not in raw units.
+        let mut log_min = (1.0, 100.0);
+        adjust_axis_bound(&mut log_min, &AxisScale::Log, true, -0.05);
+        assert!((log_min.0 - 10f64.powf(-0.1)).abs() < 1e-9);
+        assert_eq!(log_min.1, 100.0);
+
+        let mut log_max = (1.0, 100.0);
+        adjust_axis_bound(&mut log_max, &AxisScale::Log, false, 0.05);
+        assert_eq!(log_max.0, 1.0);
+        assert!((log_max.1 - 10f64.powf(2.1)).abs() < 1e-9);
+
+        // Non-finite input and zero steps are ignored.
         let mut nan_range = (f64::NAN, 1.0);
-        adjust_axis_bound(&mut nan_range, &AxisScale::Linear, false, 0.8);
+        adjust_axis_bound(&mut nan_range, &AxisScale::Linear, false, 0.05);
         assert!(nan_range.0.is_nan());
         assert_eq!(nan_range.1, 1.0);
+
+        let mut unchanged = (0.0, 10.0);
+        adjust_axis_bound(&mut unchanged, &AxisScale::Linear, true, 0.0);
+        assert_eq!(unchanged, (0.0, 10.0));
+    }
+
+    #[test]
+    fn changing_a_detached_channel_refits_the_axes() {
+        let dir = std::path::Path::new("/tmp/opencode");
+        std::fs::create_dir_all(dir).unwrap();
+        let fcs_path = dir.join("popout_channel_change.fcs");
+        write_fcs(&fcs_path, 4, 3);
+
+        let mut app = FlowersApp::default();
+        app.load_file(&fcs_path);
+        app.samples[0].apply_gates = true;
+        // Make the third channel live at a completely different scale than
+        // the first two (FSC/SSC vs. a fluorescence marker).
+        for event in 0..4 {
+            let value = 1000.0 + event as f32;
+            app.samples[0].fcs.data[[event, 2]] = value;
+            app.samples[0].raw_data[[event, 2]] = value;
+        }
+        let gate = app.push_gate(
+            "All".into(),
+            GateKind::Rect {
+                x_min: -1.0,
+                x_max: 2000.0,
+                y_min: -1.0,
+                y_max: 2000.0,
+                angle: 0.0,
+            },
+            None,
+            0,
+            1,
+        );
+        app.recompute_populations();
+        assert_eq!(app.pop_indices[gate].len(), 4);
+
+        let mut st = PopoutState {
+            open: true,
+            gate: Some(gate),
+            x_param: Some(0),
+            y_param: Some(1),
+            x_range: (0.0, 1.0),
+            y_range: (0.0, 1.0),
+            ..Default::default()
+        };
+        // Selecting the third channel must refit the X range immediately, just
+        // like the arrow buttons and the explicit Auto range button do.
+        app.set_popout_param(&mut st, true, Some(2));
+        assert!(
+            st.x_range.0 > 500.0,
+            "X range should follow the new channel scale: {:?}",
+            st.x_range
+        );
+        app.set_popout_param(&mut st, false, Some(2));
+        assert!(
+            st.y_range.0 > 500.0,
+            "Y range should follow the new channel scale: {:?}",
+            st.y_range
+        );
     }
 
     #[test]
@@ -11971,6 +12236,71 @@ mod tests {
     }
 
     #[test]
+    fn adding_a_gate_does_not_resize_the_central_plot_area() {
+        let dir = std::path::Path::new("/tmp/opencode");
+        std::fs::create_dir_all(dir).unwrap();
+        let fcs_path = dir.join("gate_panel_resize.fcs");
+        write_fcs(&fcs_path, 4, 2);
+
+        let mut app = FlowersApp::default();
+        app.load_file(&fcs_path);
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+
+        fn run_frames(ctx: &egui::Context, app: &mut FlowersApp, raw: &egui::RawInput) {
+            for _ in 0..3 {
+                let _ = ctx.run(raw.clone(), |ctx| app.draw(ctx));
+            }
+        }
+        fn card_rects(ctx: &egui::Context) -> (egui::Rect, egui::Rect) {
+            ctx.data(|d| {
+                d.get_temp::<(egui::Rect, egui::Rect)>(egui::Id::new("central_plot_card_rects"))
+            })
+            .expect("plot card layout should be recorded")
+        }
+        fn central_panel_rect(ctx: &egui::Context) -> egui::Rect {
+            ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("central_panel_rect")))
+                .expect("central panel rect should be recorded")
+        }
+
+        run_frames(&ctx, &mut app, &raw);
+        let (before, _) = card_rects(&ctx);
+        let before_panel = central_panel_rect(&ctx);
+
+        // Creating a gate selects it, which populates the bottom gate editor
+        // with numeric editors and transform controls. That content must stay
+        // inside its panel instead of resizing the central plot.
+        app.add_default_gate();
+        assert!(app.selected_gate.is_some(), "new gate should be selected");
+        run_frames(&ctx, &mut app, &raw);
+        let (after, clip) = card_rects(&ctx);
+        let after_panel = central_panel_rect(&ctx);
+
+        assert!(
+            (before_panel.width() - after_panel.width()).abs() <= 0.5
+                && (before_panel.height() - after_panel.height()).abs() <= 0.5,
+            "the central panel must keep its size when a gate is added \
+             (before={before_panel:?}, after={after_panel:?})"
+        );
+        assert!(
+            (before.width() - after.width()).abs() <= 0.5
+                && (before.height() - after.height()).abs() <= 0.5,
+            "the central plot must keep its size when a gate is added \
+             (before={before:?}, after={after:?})"
+        );
+        assert!(
+            after.max.y <= clip.max.y + 0.5 && after.max.x <= clip.max.x + 0.5,
+            "the central plot must remain inside its panel \
+             (after={after:?}, clip={clip:?})"
+        );
+    }
+
+    #[test]
     fn save_and_load_workspace_round_trips() {
         let dir = std::path::Path::new("/tmp/opencode");
         std::fs::create_dir_all(dir).unwrap();
@@ -12487,6 +12817,97 @@ mod tests {
             !close_canceled(&output),
             "the close must go through after the user opts out of saving"
         );
+    }
+
+    fn click_test_cfg() -> PlotCfg {
+        PlotCfg {
+            points: vec![[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]],
+            x_range: (0.0, 10.0),
+            y_range: (0.0, 10.0),
+            x_scale: AxisScale::Linear,
+            y_scale: AxisScale::Linear,
+            point_color: egui::Color32::WHITE,
+            gradient: false,
+            view: ViewMode::Dots,
+            density_map: crate::plot::DensityMap::Rainbow,
+            data_overlays: Vec::new(),
+            contour_levels: 8,
+            gates: Vec::new(),
+            handles: Vec::new(),
+            x_label: String::new(),
+            y_label: String::new(),
+            interactive: true,
+            line_preview: false,
+            smoothing: 0.0,
+            resolution: 64,
+            outlier_clip_percent: 1.0,
+            large_dots: false,
+            grid: false,
+            medians: false,
+            show_event_numbers: false,
+            show_names_frequencies: false,
+            notation: crate::plot::TickNotation::Auto,
+            show_axis_labels: true,
+            show_ticks: true,
+            show_numbers: true,
+            axis_histograms: false,
+            transposed: false,
+        }
+    }
+
+    #[test]
+    fn plot_reports_a_click_without_a_drag() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 500.0));
+        let cfg = click_test_cfg();
+        let mut interact = Interact::default();
+        let pos = egui::pos2(250.0, 250.0);
+
+        let mut frame = |events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut inter = PlotInteraction::default();
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_plot(ui, "test_plot", &cfg, &mut inter);
+                });
+            });
+            let outcome = drive_interact(
+                &mut interact,
+                &inter,
+                &[],
+                None,
+                NewGateType::Quadrant,
+                0.02,
+            );
+            (inter, outcome)
+        };
+
+        frame(vec![egui::Event::PointerMoved(pos)]);
+        frame(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        }]);
+        let (inter, outcome) = frame(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        }]);
+
+        // A click without a drag is reported at the pointer position, inside
+        // the plot, and the place-on-click quadrant tool yields a `Click`
+        // outcome there.
+        assert!(inter.clicked.is_some(), "expected a click to be recorded");
+        assert_eq!(inter.pointer, inter.clicked);
+        let [px, py] = inter.clicked.unwrap();
+        assert!((0.0..=10.0).contains(&px) && (0.0..=10.0).contains(&py));
+        assert!(matches!(outcome, Some(InteractOutcome::Click(_))));
     }
 
     // Regression test for the plot / bottom gate-tools clipping bug: the

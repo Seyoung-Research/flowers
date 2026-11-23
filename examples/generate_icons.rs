@@ -15,9 +15,6 @@ use image::{ImageFormat, RgbaImage, imageops};
 use std::io::Cursor;
 use std::path::Path;
 
-/// Source artwork, embedded so the example works from any directory.
-const LOGO_JPEG: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/logo.jpeg"));
-
 /// Icon sizes that Windows asks for (`.ico`), including the 256 px Vista size.
 const ICO_SIZES: [u32; 7] = [16, 24, 32, 48, 64, 128, 256];
 
@@ -36,11 +33,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("icons");
     std::fs::create_dir_all(&out_dir)?;
 
-    let source = image::load_from_memory(LOGO_JPEG)?.to_rgba8();
+    let source = flowers::gui::logo_rgba().ok_or("could not decode logo.jpeg")?;
     println!("source logo: {}x{}", source.width(), source.height());
 
     let scaled = |size: u32| -> RgbaImage {
-        imageops::resize(&source, size, size, imageops::FilterType::Lanczos3)
+        imageops::resize(source, size, size, imageops::FilterType::Lanczos3)
     };
 
     // Plain PNGs: used by the desktop entry on Linux and by docs/tests.
