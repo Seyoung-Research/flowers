@@ -159,18 +159,291 @@ fn secondary_button(ui: &mut egui::Ui, p: Palette, text: &str) -> egui::Response
     )
 }
 
-/// An outlined secondary button with hover text.
-fn secondary_button_hover(
+/// A small, labelled cluster used to keep related toolbar commands together.
+///
+/// Every group gets the same soft fill, hairline border and caption, so the
+/// toolbar reads as a handful of meaningful sections instead of one long row of
+/// equally weighted buttons. The returned value is whatever `add` returns.
+fn toolbar_group<R>(
     ui: &mut egui::Ui,
     p: Palette,
-    text: &str,
-    hover: &str,
-) -> egui::Response {
-    let button = egui::Button::new(egui::RichText::new(text).small().color(p.ink))
+    label: &str,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    egui::Frame::none()
         .fill(p.soft)
         .stroke(egui::Stroke::new(1.0_f32, p.border))
-        .rounding(6.0);
-    ui.add(button).on_hover_text(hover)
+        .rounding(8.0)
+        .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+        .show(ui, |ui| {
+            // Always lay the group out left-to-right, even when the parent row
+            // is right-to-left. Otherwise the caption ends up *after* the
+            // controls (e.g. “Clear + Add Rectangle | Gate”), which reads like
+            // the caption belongs to the next group.
+            //
+            // The initial height must be one control row, exactly as
+            // `horizontal_wrapped` does it. A plain `with_layout` takes the
+            // parent's full remaining height and vertically centres the row
+            // inside it, which left a large empty band above the controls in
+            // fixed-height panels such as the gate editor.
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+                egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                |ui| {
+                    if !label.is_empty() {
+                        ui.label(egui::RichText::new(label).small().color(p.muted));
+                    }
+                    add(ui)
+                },
+            )
+            .inner
+        })
+        .inner
+}
+
+/// A compact dropdown that selects the gate type used for drawing.
+///
+/// One combo box replaces a row of five radio buttons (or five tool buttons),
+/// which keeps the plotting toolbar and the detached window's gating tab short
+/// while keeping every gate type one click away. The caller supplies a caption
+/// through its toolbar group, so the combo only shows the selected tool.
+fn gate_tool_combo(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    current: &mut NewGateType,
+) -> bool {
+    let mut changed = false;
+    egui::ComboBox::new(id_salt, "")
+        .selected_text(current.label())
+        .width(110.0)
+        .show_ui(ui, |ui| {
+            for kind in NewGateType::ALL {
+                if ui
+                    .selectable_value(current, kind, kind.label())
+                    .on_hover_text(kind.tool_hint())
+                    .changed()
+                {
+                    changed = true;
+                }
+            }
+        });
+    changed
+}
+
+/// A compact "view" dropdown shared by the main plot and detached windows.
+fn view_mode_combo(ui: &mut egui::Ui, id_salt: impl std::hash::Hash, view: &mut ViewMode) {
+    egui::ComboBox::new(id_salt, "")
+        .selected_text(view.label())
+        .width(100.0)
+        .show_ui(ui, |ui| {
+            for mode in [
+                ViewMode::Dots,
+                ViewMode::Contour,
+                ViewMode::Histogram,
+                ViewMode::Pseudocolor,
+                ViewMode::Zebra,
+            ] {
+                ui.selectable_value(view, mode, mode.label());
+            }
+        });
+}
+
+/// One compact scale picker row used by the sidebar and detached windows.
+///
+/// The combo box carries every transform (linear, log, arcsinh, …), so the
+/// common case and the advanced transforms live in the same, predictable place
+/// instead of being split between a scale row and an "Advanced options" menu.
+fn axis_scale_row(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    axis: &str,
+    scale: &mut AxisScale,
+) -> AxisAction {
+    let mut action = AxisAction::None;
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(axis)
+                .small()
+                .strong()
+                .color(ui.visuals().weak_text_color()),
+        );
+        let mut chosen = scale.clone();
+        egui::ComboBox::new((id_salt, axis, "scale"), "")
+            .selected_text(scale.label())
+            .width(108.0)
+            .show_ui(ui, |ui| {
+                for option in AxisScale::all() {
+                    ui.selectable_value(&mut chosen, option.clone(), option.label());
+                }
+            });
+        if chosen != *scale {
+            *scale = chosen;
+            action = AxisAction::Rescale;
+        }
+    });
+    action
+}
+
+/// One compact min/max range row used by the sidebar and detached windows.
+///
+/// Only the two editable bounds and a small "Adjust" menu are visible. The
+/// menu holds independent min/max steppers and whole-range zoom, which keeps
+/// the common range edit one drag away without covering the panel in buttons.
+fn axis_range_row(
+    ui: &mut egui::Ui,
+    p: Palette,
+    axis: &str,
+    range: &mut (f64, f64),
+    scale: &AxisScale,
+    data_range: (f64, f64),
+) -> AxisAction {
+    let mut action = AxisAction::None;
+    let span = (range.1 - range.0).abs().max(1.0);
+    let height = ui.spacing().interact_size.y;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new(axis).small().strong().color(p.muted));
+        if ui
+            .add_sized([76.0, height], range_drag_value(&mut range.0, span))
+            .changed()
+        {
+            action = AxisAction::Rescale;
+        }
+        ui.label(egui::RichText::new("–").small().color(p.muted));
+        if ui
+            .add_sized([76.0, height], range_drag_value(&mut range.1, span))
+            .changed()
+        {
+            action = AxisAction::Rescale;
+        }
+        if range.0 > range.1 {
+            std::mem::swap(&mut range.0, &mut range.1);
+        }
+        ui.menu_button(format!("Adjust##{axis}_range"), |ui| {
+            ui.label(
+                egui::RichText::new("Move each bound")
+                    .small()
+                    .color(p.muted),
+            );
+            ui.horizontal(|ui| {
+                ui.label("min");
+                if ui.small_button("−").clicked() {
+                    adjust_axis_bound(range, scale, true, -0.05);
+                }
+                if ui.small_button("+").clicked() {
+                    adjust_axis_bound(range, scale, true, 0.05);
+                }
+                ui.add_space(8.0);
+                ui.label("max");
+                if ui.small_button("−").clicked() {
+                    adjust_axis_bound(range, scale, false, -0.05);
+                }
+                if ui.small_button("+").clicked() {
+                    adjust_axis_bound(range, scale, false, 0.05);
+                }
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.small_button("Zoom out").clicked() {
+                    zoom_axis_range(range, scale, 1.25);
+                }
+                if ui.small_button("Zoom in").clicked() {
+                    zoom_axis_range(range, scale, 0.8);
+                }
+            });
+        });
+        if ui
+            .small_button("Fit")
+            .on_hover_text(format!("Fit the {axis} range to the data"))
+            .clicked()
+        {
+            *range = normalize_span(data_range.0, data_range.1);
+            action = AxisAction::AutoRange;
+        }
+    });
+    action
+}
+
+/// One bound of an axis with explicit − / + steppers, exactly like the
+/// FlowJo-style controls requested for detached windows.
+///
+/// Returns true when either the buttons or the typed value changed the range.
+fn axis_bound_stepper(
+    ui: &mut egui::Ui,
+    range: &mut (f64, f64),
+    scale: &AxisScale,
+    is_min: bool,
+) -> bool {
+    let span = (range.1 - range.0).abs().max(1e-9);
+    let height = ui.spacing().interact_size.y;
+    let mut changed = false;
+    if ui
+        .small_button("−")
+        .on_hover_text(if is_min {
+            "Decrease the minimum"
+        } else {
+            "Decrease the maximum"
+        })
+        .clicked()
+    {
+        adjust_axis_bound(range, scale, is_min, -0.05);
+        changed = true;
+    }
+    let value = if is_min { &mut range.0 } else { &mut range.1 };
+    if ui
+        .add_sized([72.0, height], range_drag_value(value, span))
+        .changed()
+    {
+        changed = true;
+    }
+    if ui
+        .small_button("+")
+        .on_hover_text(if is_min {
+            "Increase the minimum"
+        } else {
+            "Increase the maximum"
+        })
+        .clicked()
+    {
+        adjust_axis_bound(range, scale, is_min, 0.05);
+        changed = true;
+    }
+    if changed && range.0 > range.1 {
+        std::mem::swap(&mut range.0, &mut range.1);
+    }
+    changed
+}
+
+/// Always-visible min/max strip for the detached window.
+///
+/// The old layout hid the `−` / `+` bound controls behind an “Adjust” menu and
+/// an “Axes” tab. Keeping them under the plot means changing a range never
+/// requires hunting through tabs.
+fn axis_minmax_strip(
+    ui: &mut egui::Ui,
+    p: Palette,
+    axis: &str,
+    range: &mut (f64, f64),
+    scale: &AxisScale,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new(axis).small().strong().color(p.muted));
+        ui.label(egui::RichText::new("min").small().color(p.muted));
+        changed |= axis_bound_stepper(ui, range, scale, true);
+        ui.label(egui::RichText::new("max").small().color(p.muted));
+        changed |= axis_bound_stepper(ui, range, scale, false);
+    });
+    changed
+}
+
+/// A small caption + drag value, used by the compact gate geometry rows.
+fn labelled_drag(ui: &mut egui::Ui, label: &str, value: &mut f64, speed: f64) -> bool {
+    ui.label(
+        egui::RichText::new(label)
+            .small()
+            .color(ui.visuals().weak_text_color()),
+    );
+    ui.add(egui::DragValue::new(value).speed(speed)).changed()
 }
 
 /// A toggle-style plot tool button.
@@ -794,6 +1067,45 @@ impl GateKind {
         }
     }
 
+    /// Axis-aligned data-space bounds, if the gate has finite geometry.
+    ///
+    /// Used to keep the whole gate visible when a detached window auto-fits a
+    /// population. Fitting only the events put the gate outline on (or past)
+    /// the plot edge and made the fill cover the entire view.
+    fn data_bounds(&self) -> Option<((f64, f64), (f64, f64))> {
+        match self {
+            GateKind::Rect {
+                x_min,
+                x_max,
+                y_min,
+                y_max,
+                ..
+            }
+            | GateKind::Ellipse {
+                x_min,
+                x_max,
+                y_min,
+                y_max,
+                ..
+            } => Some(((*x_min, *x_max), (*y_min, *y_max))),
+            GateKind::Polygon { vertices } if !vertices.is_empty() => {
+                let mut x = (f64::INFINITY, f64::NEG_INFINITY);
+                let mut y = (f64::INFINITY, f64::NEG_INFINITY);
+                for v in vertices {
+                    x.0 = x.0.min(v[0]);
+                    x.1 = x.1.max(v[0]);
+                    y.0 = y.0.min(v[1]);
+                    y.1 = y.1.max(v[1]);
+                }
+                Some((x, y))
+            }
+            GateKind::Bilinear { x1, y1, x2, y2, .. } => {
+                Some(((x1.min(*x2), x1.max(*x2)), (y1.min(*y2), y1.max(*y2))))
+            }
+            GateKind::Quadrant { .. } | GateKind::Mask { .. } | GateKind::Polygon { .. } => None,
+        }
+    }
+
     /// The split point (crosshair) shared by the sibling wedges of a quadrant
     /// gate, if this gate is a quadrant.
     fn quadrant_split(&self) -> Option<[f64; 2]> {
@@ -1398,15 +1710,14 @@ fn popout_gate_list_ui(
                 .show(ui, |ui| {
                     ui.label(" ");
                 });
-            let label = format!(
-                "{}  [{}]  {}",
-                gate.name,
-                gate.kind.label(),
-                counts.get(node).copied().unwrap_or(0)
-            );
+            let count = counts.get(node).copied().unwrap_or(0);
+            let label = format!("{}  ·  {}", gate.name, count);
             if ui
                 .selectable_label(selected == Some(node), label)
-                .on_hover_text("Select this gate to move it, even if another gate covers it")
+                .on_hover_text(format!(
+                    "{} · {count} events · select to move it, even if another gate covers it",
+                    gate.kind.label()
+                ))
                 .clicked()
             {
                 picked = Some(node);
@@ -1892,18 +2203,25 @@ fn gate_stroke(g: &GateVisual) -> egui::Stroke {
     egui::Stroke::new(width, g.color)
 }
 
-/// Mean of the finite vertices, used to anchor population labels.
-fn polygon_centroid(points: &[[f64; 2]]) -> Option<[f64; 2]> {
-    let mut sum = [0.0f64, 0.0f64];
-    let mut n = 0usize;
+/// Top-left anchor inside a polygon, used for gate labels.
+///
+/// Labels used to sit at the centroid, where they covered the densest part of
+/// the event cloud and nested gates stacked their labels on top of each other.
+fn polygon_label_anchor(points: &[[f64; 2]]) -> Option<[f64; 2]> {
+    let mut x = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut y = (f64::INFINITY, f64::NEG_INFINITY);
     for point in points {
         if point[0].is_finite() && point[1].is_finite() {
-            sum[0] += point[0];
-            sum[1] += point[1];
-            n += 1;
+            x.0 = x.0.min(point[0]);
+            x.1 = x.1.max(point[0]);
+            y.0 = y.0.min(point[1]);
+            y.1 = y.1.max(point[1]);
         }
     }
-    (n > 0).then(|| [sum[0] / n as f64, sum[1] / n as f64])
+    if !x.0.is_finite() || !y.0.is_finite() {
+        return None;
+    }
+    Some([x.0 + (x.1 - x.0) * 0.03, y.1 - (y.1 - y.0) * 0.06])
 }
 
 /// Everything needed to draw one plot.
@@ -2407,10 +2725,19 @@ fn show_plot(ui: &mut egui::Ui, id: &str, cfg: &PlotCfg, inter: &mut PlotInterac
                     && let (Some(px), Some(py)) =
                         (cfg.x_scale.transform(*lx), cfg.y_scale.transform(*ly))
                 {
+                    // The selected gate gets a light, outlined label so it
+                    // stays legible over its own fill and the event cloud.
+                    // Other gates use their outline colour and just the name.
+                    let color = if g.selected {
+                        plot_ui.ctx().style().visuals.strong_text_color()
+                    } else {
+                        plot_ui.ctx().style().visuals.text_color()
+                    };
                     plot_ui.text(
                         egui_plot::Text::new(egui_plot::PlotPoint::new(px, py), text.as_str())
-                            .color(g.color)
-                            .anchor(egui::Align2::CENTER_CENTER)
+                            .color(color)
+                            .anchor(egui::Align2::LEFT_TOP)
+                            .highlight(g.selected)
                             .allow_hover(false),
                     );
                 }
@@ -2664,6 +2991,18 @@ impl NewGateType {
             NewGateType::Bilinear => "Bilinear",
         }
     }
+
+    /// One-line usage hint shown in the gate-tool dropdown.
+    fn tool_hint(self) -> &'static str {
+        match self {
+            NewGateType::Rect => "Drag a rectangle around a population",
+            NewGateType::Ellipse => "Drag an ellipse around a population",
+            NewGateType::Polygon => "Drag to draw a free-form polygon",
+            NewGateType::Quadrant => "Click to split the plot into four quadrants",
+            NewGateType::Bilinear => "Drag a line; events on one side are gated",
+        }
+    }
+
     const ALL: [NewGateType; 5] = [
         NewGateType::Rect,
         NewGateType::Ellipse,
@@ -2775,6 +3114,57 @@ struct LayoutDrag {
     grab: egui::Vec2,
 }
 
+/// Tabs in a detached population window.
+///
+/// Detached windows used to expose every control in one very tall column.
+/// Splitting the controls into four short, named tabs keeps the plot visible
+/// and makes the purpose of each control obvious.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PopoutTab {
+    #[default]
+    Plot,
+    Axes,
+    Style,
+    Gating,
+}
+
+/// Which populations the Table Editor includes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TableScope {
+    /// One column per population.
+    #[default]
+    AllPopulations,
+    /// Only the population currently selected in the gate tree.
+    SelectedPopulation,
+}
+
+impl TableScope {
+    fn label(self) -> &'static str {
+        match self {
+            TableScope::AllPopulations => "All populations",
+            TableScope::SelectedPopulation => "Selected population",
+        }
+    }
+}
+
+impl PopoutTab {
+    const ALL: [PopoutTab; 4] = [
+        PopoutTab::Plot,
+        PopoutTab::Axes,
+        PopoutTab::Style,
+        PopoutTab::Gating,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            PopoutTab::Plot => "Plot",
+            PopoutTab::Axes => "Axes",
+            PopoutTab::Style => "Style",
+            PopoutTab::Gating => "Gating",
+        }
+    }
+}
+
 /// Detached-window state: an independently configurable view of one population.
 #[derive(Clone)]
 struct PopoutState {
@@ -2795,6 +3185,9 @@ struct PopoutState {
     new_gate_type: NewGateType,
     selected_gate: Option<usize>,
     interact: Interact,
+    /// Active control tab. The plot itself is always visible; the tab only
+    /// chooses which compact control strip is shown above it.
+    tab: PopoutTab,
 }
 
 impl Default for PopoutState {
@@ -2816,6 +3209,7 @@ impl Default for PopoutState {
             new_gate_type: NewGateType::Rect,
             selected_gate: None,
             interact: Interact::default(),
+            tab: PopoutTab::Plot,
         }
     }
 }
@@ -3046,6 +3440,10 @@ pub struct FlowersApp {
 
     /// Whether the Table Editor window is open.
     table_open: bool,
+    /// Parameter filter for the Table Editor. `None` shows every parameter.
+    table_parameter: Option<usize>,
+    /// Whether the Table Editor lists every population or just the selected one.
+    table_scope: TableScope,
     /// Show every population as a small plot in the main window instead of the
     /// single selected-axes plot.
     population_grid: bool,
@@ -3145,6 +3543,8 @@ impl Default for FlowersApp {
             lookup_source: None,
             lookup_message: String::new(),
             table_open: false,
+            table_parameter: None,
+            table_scope: TableScope::AllPopulations,
             population_grid: false,
             name_edit: String::new(),
             status: "Ready — load an FCS file".to_string(),
@@ -3327,6 +3727,50 @@ fn format_edit_num(v: f64) -> String {
     }
 }
 
+/// Format a computed statistic for the read-only Table Editor.
+///
+/// The raw `f64` formatting produced values such as `0.4858802930979824`,
+/// which made the table look like debug output. This keeps four significant
+/// figures, trims redundant zeros and falls back to scientific notation for
+/// very large or very small values.
+fn format_stat_value(v: f64) -> String {
+    if !v.is_finite() {
+        return "—".to_string();
+    }
+    if v == 0.0 {
+        return "0".to_string();
+    }
+    let abs = v.abs();
+    let text = if !(1.0e-3..1.0e5).contains(&abs) {
+        let exponent = abs.log10().floor() as i32;
+        let mantissa = v / 10.0f64.powi(exponent);
+        let mut rounded = (mantissa * 1000.0).round() / 1000.0;
+        let mut exponent = exponent;
+        if rounded >= 10.0 {
+            rounded /= 10.0;
+            exponent += 1;
+        }
+        format!("{rounded:.3}e{exponent}")
+    } else if abs >= 1000.0 {
+        let rounded = (v * 10.0).round() / 10.0;
+        format!("{rounded:.1}")
+    } else {
+        let rounded = (v * 10000.0).round() / 10000.0;
+        format!("{rounded:.4}")
+    };
+    // Trim trailing zeros (1.2300 -> 1.23, 100.0 -> 100).
+    if let Some((whole, frac)) = text.split_once('.') {
+        let frac = frac.trim_end_matches('0');
+        if frac.is_empty() {
+            whole.to_string()
+        } else {
+            format!("{whole}.{frac}")
+        }
+    } else {
+        text
+    }
+}
+
 /// A `DragValue` for editing one end of an axis range.
 ///
 /// The drag speed scales with the axis `span`, so a 10^7-wide axis can be swept
@@ -3423,161 +3867,6 @@ enum AxisAction {
     Rescale,
     /// "Auto" was pressed: refit the ranges to the data.
     AutoRange,
-}
-
-/// One axis row of a detached population window.
-///
-/// Each axis exposes its primary transforms (**Log**, **Linear**) and an
-/// **Advanced options** dropdown for the remaining transform types. The
-/// minimum and maximum are always visible below the transform row, each with
-/// independent **−** / **+** buttons and an editable number, so a range can be
-/// nudged manually without opening a menu.
-fn popout_axis_row(
-    ui: &mut egui::Ui,
-    p: Palette,
-    st: &mut PopoutState,
-    axis_x: bool,
-) -> AxisAction {
-    let mut action = AxisAction::None;
-    let axis = if axis_x { "X" } else { "Y" };
-    // Work on a copy so the range/zoom controls below can borrow the range
-    // without fighting the borrow checker over the same `PopoutState`.
-    let mut scale = if axis_x {
-        st.x_scale.clone()
-    } else {
-        st.y_scale.clone()
-    };
-
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            egui::RichText::new(format!("{axis} axis:"))
-                .small()
-                .color(p.muted),
-        );
-        for quick in [AxisScale::Log, AxisScale::Linear] {
-            if ui.selectable_label(scale == quick, quick.label()).clicked() {
-                scale = quick;
-                action = AxisAction::Rescale;
-            }
-        }
-
-        let advanced: Vec<AxisScale> = AxisScale::all()
-            .into_iter()
-            .filter(|s| !s.is_linear() && *s != AxisScale::Log)
-            .collect();
-        ui.menu_button(format!("Advanced options ({axis}) ▾"), |ui| {
-            ui.set_min_width(250.0);
-            ui.label(
-                egui::RichText::new("Other transforms")
-                    .small()
-                    .color(p.muted),
-            );
-            for option in &advanced {
-                if ui
-                    .selectable_label(scale == *option, option.label())
-                    .clicked()
-                {
-                    scale = option.clone();
-                    action = AxisAction::Rescale;
-                    ui.close_menu();
-                }
-            }
-
-            ui.separator();
-            ui.label(egui::RichText::new("Zoom both ends").small().color(p.muted));
-            ui.horizontal(|ui| {
-                let range = if axis_x {
-                    &mut st.x_range
-                } else {
-                    &mut st.y_range
-                };
-                if ui
-                    .small_button("−")
-                    .on_hover_text(format!("Zoom {axis} out"))
-                    .clicked()
-                {
-                    zoom_axis_range(range, &scale, 1.25);
-                }
-                if ui
-                    .small_button("+")
-                    .on_hover_text(format!("Zoom {axis} in"))
-                    .clicked()
-                {
-                    zoom_axis_range(range, &scale, 0.8);
-                }
-                if ui
-                    .small_button("Auto")
-                    .on_hover_text("Fit the range to the events again")
-                    .clicked()
-                {
-                    action = AxisAction::AutoRange;
-                }
-            });
-        });
-    });
-
-    // Always-visible min / max editor. The − / + buttons move only one bound,
-    // unlike the zoom controls above which move both ends around the centre.
-    ui.horizontal_wrapped(|ui| {
-        let range = if axis_x {
-            &mut st.x_range
-        } else {
-            &mut st.y_range
-        };
-        let span = (range.1 - range.0).abs().max(1.0);
-        let row_height = ui.spacing().interact_size.y;
-
-        ui.label(egui::RichText::new("Min").small().color(p.muted));
-        if ui
-            .small_button("−")
-            .on_hover_text(format!("Lower the {axis} minimum"))
-            .clicked()
-        {
-            adjust_axis_bound(range, &scale, true, -0.05);
-        }
-        ui.add_sized([72.0, row_height], range_drag_value(&mut range.0, span));
-        if ui
-            .small_button("+")
-            .on_hover_text(format!("Raise the {axis} minimum"))
-            .clicked()
-        {
-            adjust_axis_bound(range, &scale, true, 0.05);
-        }
-
-        ui.add_space(8.0);
-        ui.label(egui::RichText::new("Max").small().color(p.muted));
-        if ui
-            .small_button("−")
-            .on_hover_text(format!("Lower the {axis} maximum"))
-            .clicked()
-        {
-            adjust_axis_bound(range, &scale, false, -0.05);
-        }
-        ui.add_sized([72.0, row_height], range_drag_value(&mut range.1, span));
-        if ui
-            .small_button("+")
-            .on_hover_text(format!("Raise the {axis} maximum"))
-            .clicked()
-        {
-            adjust_axis_bound(range, &scale, false, 0.05);
-        }
-
-        ui.add_space(8.0);
-        if ui
-            .small_button("Auto")
-            .on_hover_text("Fit the range to the events again")
-            .clicked()
-        {
-            action = AxisAction::AutoRange;
-        }
-    });
-
-    if axis_x {
-        st.x_scale = scale;
-    } else {
-        st.y_scale = scale;
-    }
-    action
 }
 
 // -- workspace (de)serialisation helpers -----------------------------------
@@ -3871,6 +4160,16 @@ fn parameter_kind(fcs: &FcsFile, idx: usize) -> String {
     } else {
         empty
     }
+}
+
+/// Expand a data range by `frac` of its span in transformed space, so log
+/// ranges stay positive and keep the same visual margin.
+fn pad_range(range: (f64, f64), scale: &AxisScale, frac: f64) -> (f64, f64) {
+    let (Some(t0), Some(t1)) = (scale.transform(range.0), scale.transform(range.1)) else {
+        return range;
+    };
+    let pad = (t1 - t0).abs() * frac;
+    (scale.inverse(t0 - pad), scale.inverse(t1 + pad))
 }
 
 fn bounds_for(values: &[f64], scale: &AxisScale) -> (f64, f64) {
@@ -4466,6 +4765,62 @@ impl FlowersApp {
                 .retain(|row| configured.contains(&row.statistic));
         }
         vec![profile]
+    }
+
+    /// Profiles for every population in the current sample, used by the Table
+    /// Editor.
+    ///
+    /// The first column is always "All events", so the table is useful before
+    /// any gates exist, and every gate follows in tree order (parents before
+    /// children). The same configured statistic sets are applied as in the
+    /// statistics panel, so both views agree.
+    fn table_profiles(&self) -> Vec<crate::statistics::PopulationProfile> {
+        let Some(fcs) = self.current_fcs() else {
+            return Vec::new();
+        };
+        let total_count = fcs.event_count;
+        if total_count == 0 {
+            return Vec::new();
+        }
+        let names = parameter_names(fcs);
+        let configured: Vec<crate::statistics::Statistic> = self
+            .statistic_sets
+            .iter()
+            .flat_map(|set| set.stats.iter().map(|spec| spec.statistic.clone()))
+            .collect();
+
+        let mut profiles = Vec::with_capacity(self.gates.len() + 1);
+        let all_indices: Vec<usize> = (0..total_count).collect();
+        profiles.push(crate::statistics::compute_profile(
+            "All events",
+            &fcs.data,
+            &all_indices,
+            &names,
+            None,
+            Some(total_count),
+        ));
+        for (i, gate) in self.gates.iter().enumerate() {
+            let indices: &[usize] = self.pop_indices.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
+            let parent_count = gate
+                .parent
+                .and_then(|p| self.pop_indices.get(p).map(|v| v.len()));
+            profiles.push(crate::statistics::compute_profile(
+                &gate.name,
+                &fcs.data,
+                indices,
+                &names,
+                parent_count,
+                Some(total_count),
+            ));
+        }
+        if !configured.is_empty() {
+            for profile in &mut profiles {
+                profile
+                    .stats
+                    .retain(|row| configured.contains(&row.statistic));
+            }
+        }
+        profiles
     }
 
     #[cfg(test)]
@@ -6100,8 +6455,30 @@ impl FlowersApp {
         let pts = self.population_points_xy(gate_idx, x, y);
         let xs: Vec<f64> = pts.iter().map(|p| p[0]).collect();
         let ys: Vec<f64> = pts.iter().map(|p| p[1]).collect();
-        st.x_range = bounds_for(&xs, &st.x_scale);
-        st.y_range = bounds_for(&ys, &st.y_scale);
+        let mut x_range = bounds_for(&xs, &st.x_scale);
+        let mut y_range = bounds_for(&ys, &st.y_scale);
+
+        // Include the gate itself and add a margin. Fitting only the events
+        // put the outline on the plot edge and let the translucent fill cover
+        // the whole view, which read as a solid orange rectangle.
+        // Gate geometry is expressed in the gate's own channel units, so only
+        // include it when the window is showing those channels. After switching
+        // X/Y to a different parameter the event bounds are the only meaningful
+        // scale.
+        if let Some(gate) = self.gates.get(gate_idx)
+            && gate.x_idx == x
+            && gate.y_idx == y
+            && let Some((gx, gy)) = gate.kind.data_bounds()
+        {
+            x_range.0 = x_range.0.min(gx.0);
+            x_range.1 = x_range.1.max(gx.1);
+            y_range.0 = y_range.0.min(gy.0);
+            y_range.1 = y_range.1.max(gy.1);
+            x_range = pad_range(x_range, &st.x_scale, 0.08);
+            y_range = pad_range(y_range, &st.y_scale, 0.08);
+        }
+        st.x_range = x_range;
+        st.y_range = y_range;
     }
 
     /// Change one axis channel in a detached window and refit both ranges.
@@ -6155,7 +6532,9 @@ impl FlowersApp {
         };
         let subset_len = self.pop_indices.get(gate_idx).map(|v| v.len()).unwrap_or(0);
 
-        // ----- Graph-window navigation (V7) -----
+        // ----- Compact navigation strip -----
+        // Sample stepping, hierarchy navigation and window actions are three
+        // separate groups instead of one long, undifferentiated button row.
         let has_parent = self.gates.get(gate_idx).is_some_and(|g| g.parent.is_some());
         let has_children = self
             .children
@@ -6172,262 +6551,386 @@ impl FlowersApp {
                     .count()
             })
             .unwrap_or(0);
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Graph:").small().color(p.muted));
-            if secondary_button(ui, p, "◀ Sample")
-                .on_hover_text("Previous sample (Alt+PageUp)")
-                .clicked()
-            {
-                self.step_sample(-1);
-            }
-            if secondary_button(ui, p, "Sample ▶")
-                .on_hover_text("Next sample (Alt+PageDown)")
-                .clicked()
-            {
-                self.step_sample(1);
-            }
-            ui.separator();
-            if ui
-                .add_enabled(
-                    has_parent,
-                    egui::Button::new(egui::RichText::new("Parent").small()),
-                )
-                .on_hover_text("Parent population (Cmd+[)")
-                .clicked()
-            {
-                self.navigate_popout(st, PopNav::Parent);
-            }
-            if ui
-                .add_enabled(
-                    has_children,
-                    egui::Button::new(egui::RichText::new("Child").small()),
-                )
-                .on_hover_text("First child population (Cmd+])")
-                .clicked()
-            {
-                self.navigate_popout(st, PopNav::FirstChild);
-            }
-            if ui
-                .add_enabled(
-                    sibling_count > 1,
-                    egui::Button::new(egui::RichText::new("Sibling").small()),
-                )
-                .on_hover_text("Next sibling population (Cmd+Shift+])")
-                .clicked()
-            {
-                self.navigate_popout(st, PopNav::NextSibling);
-            }
-            ui.separator();
-            if secondary_button(ui, p, "Duplicate window")
-                .on_hover_text("Duplicate this graph window (Cmd+Shift+D)")
-                .clicked()
-            {
-                self.duplicate_popout(st);
-            }
-        });
-
         ui.horizontal_wrapped(|ui| {
-            let xt = st
-                .x_param
-                .and_then(|i| names.get(i).cloned())
-                .unwrap_or_else(|| "Select X".to_string());
-            if ui
-                .small_button("◀")
-                .on_hover_text("Previous X parameter (Alt+Left)")
-                .clicked()
-            {
-                let next = cycle_param(st.x_param, names.len(), -1);
-                self.set_popout_param(st, true, next);
-            }
-            let mut x_selection = st.x_param;
-            egui::ComboBox::new(("popout_x", idx), "X")
-                .selected_text(xt)
-                .show_ui(ui, |ui| {
-                    for (i, name) in names.iter().enumerate() {
-                        ui.selectable_value(&mut x_selection, Some(i), name.clone());
-                    }
-                });
-            if x_selection != st.x_param {
-                self.set_popout_param(st, true, x_selection);
-            }
-            if ui
-                .small_button("▶")
-                .on_hover_text("Next X parameter (Alt+Right)")
-                .clicked()
-            {
-                let next = cycle_param(st.x_param, names.len(), 1);
-                self.set_popout_param(st, true, next);
-            }
-            let yt = st
-                .y_param
-                .and_then(|i| names.get(i).cloned())
-                .unwrap_or_else(|| "Select Y".to_string());
-            if ui
-                .small_button("◀")
-                .on_hover_text("Previous Y parameter (Alt+Down)")
-                .clicked()
-            {
-                let next = cycle_param(st.y_param, names.len(), -1);
-                self.set_popout_param(st, false, next);
-            }
-            let mut y_selection = st.y_param;
-            egui::ComboBox::new(("popout_y", idx), "Y")
-                .selected_text(yt)
-                .show_ui(ui, |ui| {
-                    for (i, name) in names.iter().enumerate() {
-                        ui.selectable_value(&mut y_selection, Some(i), name.clone());
-                    }
-                });
-            if y_selection != st.y_param {
-                self.set_popout_param(st, false, y_selection);
-            }
-            if ui
-                .small_button("▶")
-                .on_hover_text("Next Y parameter (Alt+Up)")
-                .clicked()
-            {
-                let next = cycle_param(st.y_param, names.len(), 1);
-                self.set_popout_param(st, false, next);
-            }
-            if secondary_button(ui, p, "Auto range").clicked() {
-                self.popout_auto_range(st);
-            }
-            ui.label(
-                egui::RichText::new(format!("{subset_len} events"))
-                    .small()
-                    .color(p.muted),
-            );
-        });
-
-        // Axis controls: Log / Linear / Advanced transforms plus an always-visible
-        // min/max range editor for each axis. Keeping the range controls inline
-        // makes manual − / + adjustments discoverable while the dropdown holds
-        // the less common transforms and whole-range zoom buttons.
-        let x_action = popout_axis_row(ui, p, st, true);
-        let y_action = popout_axis_row(ui, p, st, false);
-        if x_action != AxisAction::None || y_action != AxisAction::None {
-            self.popout_auto_range(st);
-        }
-
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Dot colour:").small().color(p.muted));
-            ui.color_edit_button_srgba(&mut st.point_color);
-            ui.checkbox(&mut st.gradient, "Gradient");
-            ui.label(egui::RichText::new("View:").small().color(p.muted));
-            for mode in [
-                ViewMode::Dots,
-                ViewMode::Contour,
-                ViewMode::Histogram,
-                ViewMode::Pseudocolor,
-                ViewMode::Zebra,
-            ] {
-                if ui.selectable_label(st.view == mode, mode.label()).clicked() {
-                    st.view = mode;
+            toolbar_group(ui, p, "Sample", |ui| {
+                if tool_button(ui, p, "Prev", false)
+                    .on_hover_text("Previous sample (Alt+PageUp)")
+                    .clicked()
+                {
+                    self.step_sample(-1);
                 }
-            }
-            if matches!(st.view, ViewMode::Contour) {
-                ui.add(egui::Slider::new(&mut st.contour_levels, 3..=100).text("levels"));
-            }
-            if matches!(st.view, ViewMode::Pseudocolor | ViewMode::Zebra) {
-                ui.label(egui::RichText::new("Map:").small().color(p.muted));
-                egui::ComboBox::new(("popout_density_map", idx), "")
-                    .selected_text(st.density_map.label())
-                    .show_ui(ui, |ui| {
-                        for map in crate::plot::DensityMap::all() {
-                            ui.selectable_value(&mut st.density_map, map, map.label());
+                if tool_button(ui, p, "Next", false)
+                    .on_hover_text("Next sample (Alt+PageDown)")
+                    .clicked()
+                {
+                    self.step_sample(1);
+                }
+            });
+            ui.add_space(4.0);
+            toolbar_group(ui, p, "Population", |ui| {
+                ui.add_enabled_ui(has_parent || has_children || sibling_count > 1, |ui| {
+                    ui.menu_button("Navigate", |ui| {
+                        if ui
+                            .add_enabled(has_parent, egui::Button::new("Parent population"))
+                            .on_hover_text("Cmd+[")
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            self.navigate_popout(st, PopNav::Parent);
+                        }
+                        if ui
+                            .add_enabled(has_children, egui::Button::new("First child"))
+                            .on_hover_text("Cmd+]")
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            self.navigate_popout(st, PopNav::FirstChild);
+                        }
+                        if ui
+                            .add_enabled(sibling_count > 1, egui::Button::new("Next sibling"))
+                            .on_hover_text("Cmd+Shift+]")
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            self.navigate_popout(st, PopNav::NextSibling);
                         }
                     });
-            }
+                });
+            });
+            ui.add_space(4.0);
+            toolbar_group(ui, p, "Window", |ui| {
+                if secondary_button(ui, p, "Add to layout").clicked() {
+                    self.add_layout_popout(st);
+                }
+                ui.menu_button("More", |ui| {
+                    if ui.button("Duplicate this window").clicked() {
+                        ui.close_menu();
+                        self.duplicate_popout(st);
+                    }
+                });
+            });
         });
 
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("New gate:").small().color(p.muted));
-            for gt in NewGateType::ALL {
-                ui.radio_value(&mut st.new_gate_type, gt, gt.label());
+        // ----- One tab strip instead of a wall of controls -----
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("Options").small().color(p.muted));
+            for tab in PopoutTab::ALL {
+                if ui
+                    .selectable_label(st.tab == tab, tab.label())
+                    .on_hover_text(match tab {
+                        PopoutTab::Plot => "Channels and the visible event count",
+                        PopoutTab::Axes => "Scales, transforms and fit buttons",
+                        PopoutTab::Style => "Colour, density map and view mode",
+                        PopoutTab::Gating => "Draw, select and transform gates",
+                    })
+                    .clicked()
+                {
+                    st.tab = tab;
+                }
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(format!("{subset_len} events"))
+                        .small()
+                        .color(p.muted),
+                );
+            });
         });
+        ui.separator();
 
-        // Gate chooser. Gates drawn on the same axes overlap, and the one
-        // underneath cannot be clicked on the plot, so it can be selected here
-        // and then moved with the transform buttons or by dragging it.
-        if let (Some(x), Some(y)) = (st.x_param, st.y_param) {
-            let entries = gates_on_pair(&self.gates, &self.children, x, y);
-            if !entries.is_empty() {
-                egui::CollapsingHeader::new(format!("Gates on this plot ({})", entries.len()))
-                    .default_open(true)
+        // The per-tab controls can change height (especially the selected-gate
+        // transform row). Scroll them inside a capped area so the window never
+        // grows taller than the screen and pushes its footer off the bottom.
+        let controls_height = (ui.ctx().screen_rect().height() * 0.27).clamp(120.0, 240.0);
+        egui::ScrollArea::vertical()
+            .max_height(controls_height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+        match st.tab {
+            PopoutTab::Plot => {
+                egui::Frame::none()
+                    .fill(p.soft)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border))
+                    .rounding(8.0)
+                    .inner_margin(egui::Margin::symmetric(8.0, 5.0))
                     .show(ui, |ui| {
-                        let counts: Vec<usize> = self.pop_indices.iter().map(|v| v.len()).collect();
-                        egui::ScrollArea::vertical()
-                            .max_height(130.0)
-                            .show(ui, |ui| {
-                                if let Some(gi) = popout_gate_list_ui(
-                                    ui,
-                                    p,
-                                    &self.gates,
-                                    &entries,
-                                    &counts,
-                                    st.selected_gate,
-                                ) {
-                                    st.selected_gate = Some(gi);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new("X").small().strong().color(p.muted),
+                            );
+                            let mut x_selection = st.x_param;
+                            egui::ComboBox::new(("popout_x", idx), "")
+                                .selected_text(
+                                    st.x_param
+                                        .and_then(|i| names.get(i).cloned())
+                                        .unwrap_or_else(|| "Select X".to_string()),
+                                )
+                                .width(160.0)
+                                .show_ui(ui, |ui| {
+                                    for (i, name) in names.iter().enumerate() {
+                                        ui.selectable_value(
+                                            &mut x_selection,
+                                            Some(i),
+                                            name.clone(),
+                                        );
+                                    }
+                                });
+                            if x_selection != st.x_param {
+                                self.set_popout_param(st, true, x_selection);
+                            }
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new("Y").small().strong().color(p.muted),
+                            );
+                            let mut y_selection = st.y_param;
+                            egui::ComboBox::new(("popout_y", idx), "")
+                                .selected_text(
+                                    st.y_param
+                                        .and_then(|i| names.get(i).cloned())
+                                        .unwrap_or_else(|| "Select Y".to_string()),
+                                )
+                                .width(160.0)
+                                .show_ui(ui, |ui| {
+                                    for (i, name) in names.iter().enumerate() {
+                                        ui.selectable_value(
+                                            &mut y_selection,
+                                            Some(i),
+                                            name.clone(),
+                                        );
+                                    }
+                                });
+                            if y_selection != st.y_param {
+                                self.set_popout_param(st, false, y_selection);
+                            }
+                            ui.add_space(8.0);
+                            if st.x_param.is_some()
+                                && st.y_param.is_some()
+                                && secondary_button(ui, p, "Swap X / Y").clicked()
+                            {
+                                std::mem::swap(&mut st.x_param, &mut st.y_param);
+                                self.popout_auto_range(st);
+                            }
+                        });
+                        ui.label(
+                            egui::RichText::new(
+                                "Drag on the plot to draw a gate; drag the selected gate to move it.",
+                            )
+                            .small()
+                            .color(p.muted),
+                        );
+                    });
+            }
+            PopoutTab::Axes => {
+                let salt = format!("popout_axes_{idx}_{gate_idx}");
+                // Two labelled groups: Scale (X/Y transform pickers) and
+                // Range (the four editable bounds). Each row used to carry its
+                // own Fit button even though both fitted the same two axes.
+                toolbar_group(ui, p, "Scale", |ui| {
+                    ui.vertical(|ui| {
+                        let x_action = axis_scale_row(ui, &salt, "X", &mut st.x_scale);
+                        let y_action = axis_scale_row(ui, &salt, "Y", &mut st.y_scale);
+                        if x_action == AxisAction::Rescale
+                            || y_action == AxisAction::Rescale
+                        {
+                            self.popout_auto_range(st);
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                toolbar_group(ui, p, "Range", |ui| {
+                    ui.vertical(|ui| {
+                        axis_minmax_strip(ui, p, "X", &mut st.x_range, &st.x_scale);
+                        axis_minmax_strip(ui, p, "Y", &mut st.y_range, &st.y_scale);
+                        if secondary_button(ui, p, "Fit axes")
+                            .on_hover_text("Fit both ranges to the data")
+                            .clicked()
+                        {
+                            self.popout_auto_range(st);
+                        }
+                    });
+                });
+                let x_ok = st
+                    .x_range
+                    .1
+                    .partial_cmp(&st.x_range.0)
+                    .is_some_and(|o| o.is_gt());
+                let y_ok = st
+                    .y_range
+                    .1
+                    .partial_cmp(&st.y_range.0)
+                    .is_some_and(|o| o.is_gt());
+                if !x_ok || !y_ok {
+                    // Steppers can collapse a span; refit a readable range.
+                    self.popout_auto_range(st);
+                }
+            }
+            PopoutTab::Style => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Colour").small().color(p.muted));
+                    ui.color_edit_button_srgba(&mut st.point_color);
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut st.gradient, "Density gradient");
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("View").small().color(p.muted));
+                    view_mode_combo(ui, ("popout_view", idx), &mut st.view);
+                });
+                if matches!(st.view, ViewMode::Contour) {
+                    ui.add(
+                        egui::Slider::new(&mut st.contour_levels, 3..=100)
+                            .text("contour levels"),
+                    );
+                }
+                if matches!(st.view, ViewMode::Pseudocolor | ViewMode::Zebra) {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Map").small().color(p.muted));
+                        egui::ComboBox::new(("popout_density_map", idx), "")
+                            .selected_text(st.density_map.label())
+                            .show_ui(ui, |ui| {
+                                for map in crate::plot::DensityMap::all() {
+                                    ui.selectable_value(
+                                        &mut st.density_map,
+                                        map,
+                                        map.label(),
+                                    );
                                 }
                             });
                     });
+                }
+            }
+            PopoutTab::Gating => {
+                ui.horizontal_wrapped(|ui| {
+                    toolbar_group(ui, p, "Draw", |ui| {
+                        gate_tool_combo(ui, ("popout_gate_tool", idx), &mut st.new_gate_type);
+                        if primary_button(ui, p, "+ Add").clicked()
+                            && let (Some(x), Some(y)) = (st.x_param, st.y_param)
+                        {
+                            let span = (st.x_range.1 - st.x_range.0)
+                                .abs()
+                                .max((st.y_range.1 - st.y_range.0).abs())
+                                .max(1e-9);
+                            let cx = (st.x_range.0 + st.x_range.1) / 2.0;
+                            let cy = (st.y_range.0 + st.y_range.1) / 2.0;
+                            let dx = span * 0.1;
+                            let dy = span * 0.1;
+                            let created = self.create_gates(
+                                [cx - dx, cy - dy],
+                                [cx + dx, cy + dy],
+                                x,
+                                y,
+                                st.gate,
+                                st.new_gate_type,
+                                span,
+                            );
+                            if let Some(&last) = created.last() {
+                                st.selected_gate = Some(last);
+                            }
+                        }
+                        if st.interact.drag_start.is_some()
+                            && ui
+                                .small_button("Cancel")
+                                .on_hover_text("Cancel the current drawing gesture")
+                                .clicked()
+                        {
+                            st.interact.drag_start = None;
+                            st.interact.drag_current = None;
+                        }
+                    });
+                });
+
+                // Gate chooser. Gates drawn on the same axes overlap, and the
+                // one underneath cannot be clicked on the plot, so it can be
+                // selected here and then moved with the transform buttons.
+                if let (Some(x), Some(y)) = (st.x_param, st.y_param) {
+                    let entries = gates_on_pair(&self.gates, &self.children, x, y);
+                    if !entries.is_empty() {
+                        ui.add_space(4.0);
+                        egui::CollapsingHeader::new(format!(
+                            "Gates on this plot ({})",
+                            entries.len()
+                        ))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            let counts: Vec<usize> =
+                                self.pop_indices.iter().map(|v| v.len()).collect();
+                            egui::ScrollArea::vertical()
+                                .max_height(110.0)
+                                .show(ui, |ui| {
+                                    if let Some(gi) = popout_gate_list_ui(
+                                        ui,
+                                        p,
+                                        &self.gates,
+                                        &entries,
+                                        &counts,
+                                        st.selected_gate,
+                                    ) {
+                                        st.selected_gate = Some(gi);
+                                    }
+                                });
+                        });
+                    }
+                }
+
+                if let Some(gi) = st.selected_gate
+                    && gi < self.gates.len()
+                {
+                    let span = (st.x_range.1 - st.x_range.0)
+                        .abs()
+                        .max((st.y_range.1 - st.y_range.0).abs())
+                        .max(1.0);
+                    let step = span * 0.02;
+                    ui.add_space(4.0);
+                    toolbar_group(ui, p, "Transform", |ui| {
+                        let mut t = false;
+                        ui.label(egui::RichText::new("Move").small().color(p.muted));
+                        if tool_button(ui, p, "Left", false).clicked() {
+                            self.nudge_gate(gi, -step, 0.0);
+                            t = true;
+                        }
+                        if tool_button(ui, p, "Right", false).clicked() {
+                            self.nudge_gate(gi, step, 0.0);
+                            t = true;
+                        }
+                        if tool_button(ui, p, "Up", false).clicked() {
+                            self.nudge_gate(gi, 0.0, step);
+                            t = true;
+                        }
+                        if tool_button(ui, p, "Down", false).clicked() {
+                            self.nudge_gate(gi, 0.0, -step);
+                            t = true;
+                        }
+                        ui.separator();
+                        ui.label(egui::RichText::new("Rotate").small().color(p.muted));
+                        if tool_button(ui, p, "−5°", false).clicked() {
+                            let c = self.gates[gi].kind.center();
+                            self.rotate_gate(gi, c, (-5.0f64).to_radians());
+                            t = true;
+                        }
+                        if tool_button(ui, p, "+5°", false).clicked() {
+                            let c = self.gates[gi].kind.center();
+                            self.rotate_gate(gi, c, (5.0f64).to_radians());
+                            t = true;
+                        }
+                        ui.separator();
+                        ui.label(egui::RichText::new("Scale").small().color(p.muted));
+                        if tool_button(ui, p, "Shrink", false).clicked() {
+                            let c = self.gates[gi].kind.center();
+                            self.scale_gate(gi, c, 0.9);
+                            t = true;
+                        }
+                        if tool_button(ui, p, "Enlarge", false).clicked() {
+                            let c = self.gates[gi].kind.center();
+                            self.scale_gate(gi, c, 1.1);
+                            t = true;
+                        }
+                        if t {
+                            self.recompute_populations();
+                        }
+                    });
+                }
             }
         }
-
-        // Manipulation buttons for the gate selected inside the popout.
-        if let Some(gi) = st.selected_gate
-            && gi < self.gates.len()
-        {
-            let span = (st.x_range.1 - st.x_range.0)
-                .abs()
-                .max((st.y_range.1 - st.y_range.0).abs())
-                .max(1.0);
-            let step = span * 0.02;
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Transform:").small().color(p.muted));
-                let mut t = false;
-                if secondary_button(ui, p, "⬅").clicked() {
-                    self.nudge_gate(gi, -step, 0.0);
-                    t = true;
-                }
-                if secondary_button(ui, p, "➡").clicked() {
-                    self.nudge_gate(gi, step, 0.0);
-                    t = true;
-                }
-                if secondary_button(ui, p, "⬆").clicked() {
-                    self.nudge_gate(gi, 0.0, step);
-                    t = true;
-                }
-                if secondary_button(ui, p, "⬇").clicked() {
-                    self.nudge_gate(gi, 0.0, -step);
-                    t = true;
-                }
-                if secondary_button_hover(ui, p, "⟲", "Rotate -5°").clicked() {
-                    let c = self.gates[gi].kind.center();
-                    self.rotate_gate(gi, c, (-5.0f64).to_radians());
-                    t = true;
-                }
-                if secondary_button_hover(ui, p, "⟳", "Rotate +5°").clicked() {
-                    let c = self.gates[gi].kind.center();
-                    self.rotate_gate(gi, c, (5.0f64).to_radians());
-                    t = true;
-                }
-                if secondary_button_hover(ui, p, "➕", "Enlarge").clicked() {
-                    let c = self.gates[gi].kind.center();
-                    self.scale_gate(gi, c, 1.1);
-                    t = true;
-                }
-                if secondary_button_hover(ui, p, "➖", "Shrink").clicked() {
-                    let c = self.gates[gi].kind.center();
-                    self.scale_gate(gi, c, 0.9);
-                    t = true;
-                }
-                if t {
-                    self.recompute_populations();
-                }
-            });
-        }
+        });
     }
 
     // -- rendering helpers --------------------------------------------------
@@ -6493,11 +6996,23 @@ impl FlowersApp {
                     total_count,
                     ancestry,
                 };
-                let text = info.text(&self.gate_labels);
+                let text = if selected == Some(i) {
+                    info.text(&self.gate_labels)
+                } else {
+                    // Only the selected gate carries the full statistics.
+                    // Showing name + count + two percentages for every gate
+                    // turned the plot into a wall of overlapping text.
+                    let mut compact = self.gate_labels.clone();
+                    compact.count = false;
+                    compact.percent_parent = false;
+                    compact.percent_total = false;
+                    compact.ancestry = false;
+                    info.text(&compact)
+                };
                 if text.is_empty() {
                     None
                 } else {
-                    polygon_centroid(&fill).map(|position| (text, position))
+                    polygon_label_anchor(&fill).map(|position| (text, position))
                 }
             } else {
                 None
@@ -7304,7 +7819,11 @@ impl FlowersApp {
             self.set_status("Select a sample and X/Y parameters first");
             return;
         };
-        let title = param_display_name(&self.samples[s].fcs, y);
+        let x_name = param_display_name(&self.samples[s].fcs, x);
+        let y_name = param_display_name(&self.samples[s].fcs, y);
+        // A panel title should say what the panel plots. It used to be just
+        // the Y channel name, which looked like a stray axis label.
+        let title = format!("{x_name} vs {y_name}");
         let preview = self.make_layout_preview(s, x, y);
         let n = self.layout_panels.len();
         let cols = 3usize;
@@ -7357,7 +7876,7 @@ impl FlowersApp {
         let gate_name = self.gates[gate_idx].name.clone();
         let x_name = param_display_name(&self.samples[s].fcs, x);
         let y_name = param_display_name(&self.samples[s].fcs, y);
-        let title = format!("Population: {gate_name} ({x_name} vs {y_name})");
+        let title = format!("{gate_name} · {x_name} vs {y_name}");
         let preview = self.make_popout_preview(s, gate_idx, x, y);
         let n = self.layout_panels.len();
         let cols = 3usize;
@@ -7492,6 +8011,16 @@ impl FlowersApp {
         let origin = response.rect.min;
         let bg = p.soft;
         painter.rect_filled(response.rect, 4.0_f32, bg);
+        if self.layout_panels.is_empty() {
+            // The blank canvas used to look broken. Say what to do next.
+            painter.text(
+                response.rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "No panels yet — use + Current plot or + Detached plot above.",
+                egui::FontId::proportional(13.0),
+                p.muted,
+            );
+        }
 
         let pointer = ui.input(|i| i.pointer.interact_pos());
         let down = ui.input(|i| i.pointer.primary_down());
@@ -7652,6 +8181,18 @@ impl FlowersApp {
                 painter.rect_filled(handle, 2.0_f32, p.teal);
             }
         }
+
+        // Empty-state guidance directly on the canvas, so a new layout is not
+        // just a blank rectangle with no obvious next step.
+        if self.layout_panels.is_empty() {
+            painter.text(
+                response.rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "No panels yet — use “+ Current plot” above to start a figure.",
+                egui::FontId::proportional(16.0),
+                p.muted,
+            );
+        }
     }
 
     /// Draw one detached graph window with its own plot spec (V7).
@@ -7667,7 +8208,11 @@ impl FlowersApp {
             .id(egui::Id::new(("popout_window", idx)))
             .open(&mut open)
             .resizable(true)
-            .default_size([760.0, 600.0])
+            // Appear instantly: these are tool windows, and the fade-in made
+            // screenshots (and fast interactions) look like the panel was
+            // translucent for the first few frames.
+            .fade_in(false)
+            .default_size([900.0, 680.0])
             .show(ctx, |ui| {
                 card_frame(p).show(ui, |ui| {
                     let Some(i) = gate_idx else {
@@ -7687,20 +8232,10 @@ impl FlowersApp {
                         return;
                     }
 
-                    ui.horizontal(|ui| {
-                        if primary_button(ui, p, "Add this plot to layout")
-                            .on_hover_text("Add this detached population view to the Layout Editor")
-                            .clicked()
-                        {
-                            self.add_layout_popout(st);
-                        }
-                    });
-                    ui.separator();
-
                     // The detached window exposes the same controls as the main
-                    // window: axes, ranges, scales, colour, view and gating.
+                    // window, grouped into navigation + four short option tabs.
                     self.popout_controls(ui, p, i, st, idx);
-                    ui.separator();
+                    ui.add_space(4.0);
 
                     let (Some(x), Some(y)) = (st.x_param, st.y_param) else {
                         ui.label(
@@ -7859,210 +8394,458 @@ impl FlowersApp {
         }
         let p = self.palette();
         let mut open = self.layout_open;
+        // Keep the editor on screen on smaller displays; it is resizable.
+        let screen = ctx.screen_rect().size();
+        let default_size = egui::vec2(
+            (screen.x - 40.0).clamp(900.0, 1240.0),
+            (screen.y - 40.0).clamp(600.0, 760.0),
+        );
         egui::Window::new("Layout Editor")
             .open(&mut open)
             .resizable(true)
-            .default_size([980.0, 700.0])
+            .fade_in(false)
+            .default_size(default_size)
             .show(ctx, |ui| {
                 card_frame(p).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if primary_button(ui, p, "Add current plot").clicked() {
-                            self.add_layout_current();
-                        }
-                        let popout_open = self.popouts.iter().any(|st| st.open);
-                        if ui
-                            .add_enabled(
-                                popout_open,
-                                egui::Button::new(
-                                    egui::RichText::new("Add detached plot")
-                                        .small()
-                                        .color(p.ink),
+                    // ---- Toolbar: Add / Arrange / Export ----
+                    // The old single row mixed creation, selection and export
+                    // buttons. Grouping them by intent makes the workflow
+                    // obvious: add panels, arrange them, then export.
+                    ui.horizontal_wrapped(|ui| {
+                        toolbar_group(ui, p, "Add panel", |ui| {
+                            if primary_button(ui, p, "+ Current plot").clicked() {
+                                self.add_layout_current();
+                            }
+                            let popout_open = self.popouts.iter().any(|st| st.open);
+                            if ui
+                                .add_enabled(
+                                    popout_open,
+                                    egui::Button::new(
+                                        egui::RichText::new("+ Detached plot").small().color(
+                                            if popout_open { p.ink } else { p.muted },
+                                        ),
+                                    )
+                                    .fill(p.soft)
+                                    .stroke(egui::Stroke::new(1.0_f32, p.border))
+                                    .rounding(6.0),
                                 )
-                                .fill(p.soft)
-                                .stroke(egui::Stroke::new(1.0_f32, p.border))
-                                .rounding(6.0),
-                            )
-                            .clicked()
-                        {
-                            self.add_layout_popout_active();
-                        }
-                        if secondary_button(ui, p, "Tile").clicked() {
-                            self.tile_layout();
-                        }
-                        ui.label(egui::RichText::new("Columns:").small().color(p.muted));
-                        ui.add(
-                            egui::DragValue::new(&mut self.layout_columns).range(1..=4),
-                        );
-                        if secondary_button(ui, p, "Bring to front").clicked()
-                            && let Some(i) = self.layout_selected
-                                && i < self.layout_panels.len() {
-                                    let p = self.layout_panels.remove(i);
-                                    self.layout_panels.push(p);
-                                    self.layout_selected = Some(self.layout_panels.len() - 1);
-                                }
-                        if secondary_button(ui, p, "Delete").clicked()
-                            && let Some(i) = self.layout_selected {
-                                if i < self.layout_panels.len() {
-                                    self.layout_panels.remove(i);
-                                }
+                                .on_hover_text(
+                                    "Add the most recently active detached population window",
+                                )
+                                .clicked()
+                            {
+                                self.add_layout_popout_active();
+                            }
+                        });
+                        ui.add_space(4.0);
+                        toolbar_group(ui, p, "Arrange", |ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.layout_panels.is_empty(),
+                                    egui::Button::new(
+                                        egui::RichText::new("Tile").small().color(
+                                            if self.layout_panels.is_empty() {
+                                                p.muted
+                                            } else {
+                                                p.ink
+                                            },
+                                        ),
+                                    )
+                                    .fill(p.soft)
+                                    .stroke(egui::Stroke::new(1.0_f32, p.border))
+                                    .rounding(6.0),
+                                )
+                                .on_hover_text("Arrange every panel in a tidy grid")
+                                .clicked()
+                            {
+                                self.tile_layout();
+                            }
+                            ui.label(egui::RichText::new("Grid cols").small().color(p.muted))
+                                .on_hover_text("Number of columns used by Tile");
+                            ui.add(egui::DragValue::new(&mut self.layout_columns).range(1..=4))
+                                .on_hover_text("Number of columns used by Tile");
+                            let selected = self
+                                .layout_selected
+                                .filter(|i| *i < self.layout_panels.len());
+                            if ui
+                                .add_enabled(
+                                    selected.is_some(),
+                                    egui::Button::new(
+                                        egui::RichText::new("Front").small().color(
+                                            if selected.is_some() { p.ink } else { p.muted },
+                                        ),
+                                    )
+                                    .fill(p.soft)
+                                    .stroke(egui::Stroke::new(1.0_f32, p.border))
+                                    .rounding(6.0),
+                                )
+                                .on_hover_text("Move the selected panel to the front")
+                                .clicked()
+                                && let Some(i) = selected
+                            {
+                                let panel = self.layout_panels.remove(i);
+                                self.layout_panels.push(panel);
+                                self.layout_selected = Some(self.layout_panels.len() - 1);
+                            }
+                            if ui
+                                .add_enabled(
+                                    selected.is_some(),
+                                    egui::Button::new(
+                                        egui::RichText::new("Delete").small().color(
+                                            if selected.is_some() { p.ink } else { p.muted },
+                                        ),
+                                    )
+                                    .fill(p.soft)
+                                    .stroke(egui::Stroke::new(1.0_f32, p.border))
+                                    .rounding(6.0),
+                                )
+                                .on_hover_text("Delete the selected panel")
+                                .clicked()
+                                && let Some(i) = selected
+                            {
+                                self.layout_panels.remove(i);
                                 self.layout_selected = None;
                             }
-                        if secondary_button(ui, p, "Clear").clicked() {
-                            self.layout_panels.clear();
-                            self.layout_selected = None;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Export:").small().color(p.muted));
-                        if secondary_button(ui, p, "SVG…").clicked()
-                            && let Some(path) = rfd::FileDialog::new()
-                                .add_filter("SVG", &["svg"])
-                                .set_file_name("layout.svg")
-                                .save_file()
+                            ui.menu_button("More", |ui| {
+                                if ui.button("Clear all panels").clicked() {
+                                    ui.close_menu();
+                                    self.layout_panels.clear();
+                                    self.layout_selected = None;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        toolbar_group(ui, p, "Export", |ui| {
+                            if secondary_button(ui, p, "SVG…").clicked()
+                                && let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("SVG", &["svg"])
+                                    .set_file_name("layout.svg")
+                                    .save_file()
                             {
                                 self.export_layout(&path);
                             }
-                        if secondary_button(ui, p, "Image…").clicked() {
-                            let mut dlg = rfd::FileDialog::new().set_file_name("layout.png");
-                            for &(name, exts) in ImageFormat::dialog_filters() {
-                                dlg = dlg.add_filter(name, exts);
+                            if secondary_button(ui, p, "Image…").clicked() {
+                                let mut dlg =
+                                    rfd::FileDialog::new().set_file_name("layout.png");
+                                for &(name, exts) in ImageFormat::dialog_filters() {
+                                    dlg = dlg.add_filter(name, exts);
+                                }
+                                if let Some(path) = dlg.save_file() {
+                                    self.export_layout_image(&path);
+                                }
                             }
-                            if let Some(path) = dlg.save_file() {
-                                self.export_layout_image(&path);
-                            }
-                        }
-                        ui.label(egui::RichText::new("scale:").small().color(p.muted));
-                        ui.add(
-                            egui::DragValue::new(&mut self.export_scale)
-                                .range(1.0..=4.0)
-                                .speed(0.1),
-                        );
-                        ui.label(
-                            egui::RichText::new(
-                                "Tip: drag a panel to move it; drag its corner handle to resize.",
+                            ui.label(egui::RichText::new("Scale ×").small().color(p.muted))
+                                .on_hover_text("Export scale factor");
+                            ui.add(
+                                egui::DragValue::new(&mut self.export_scale)
+                                    .range(1.0..=4.0)
+                                    .speed(0.1),
                             )
-                            .small()
-                            .color(p.muted),
-                        );
-                    });
-                    ui.separator();
-
-                    egui::ScrollArea::both().show(ui, |ui| {
-                        self.layout_canvas(ui, p);
-                    });
-
-                    // Per-axis label styling for the selected panel.
-                    if let Some(i) = self.layout_selected
-                        && let Some(panel) = self.layout_panels.get_mut(i) {
-                            ui.separator();
-                            ui.label(
-                                egui::RichText::new("Axis label style (selected panel)")
-                                    .strong()
-                                    .color(p.ink),
-                            );
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("X text:").small().color(p.muted));
-                                label_text_edit(ui, "lx_text", &mut panel.x_label);
-                                ui.label(egui::RichText::new("size:").small().color(p.muted));
-                                ui.add(
-                                    egui::DragValue::new(&mut panel.x_label.size)
-                                        .range(4.0..=72.0)
-                                        .speed(0.5),
-                                );
-                                ui.label(egui::RichText::new("rotate:").small().color(p.muted));
-                                ui.add(
-                                    egui::DragValue::new(&mut panel.x_label.rotation_deg)
-                                        .range(-180.0..=180.0)
-                                        .suffix("°"),
-                                );
-                                label_font_combo(ui, "lx_font", &mut panel.x_label.font);
-                                ui.color_edit_button_srgba(&mut panel.x_label.color);
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("Y text:").small().color(p.muted));
-                                label_text_edit(ui, "ly_text", &mut panel.y_label);
-                                ui.label(egui::RichText::new("size:").small().color(p.muted));
-                                ui.add(
-                                    egui::DragValue::new(&mut panel.y_label.size)
-                                        .range(4.0..=72.0)
-                                        .speed(0.5),
-                                );
-                                ui.label(egui::RichText::new("rotate:").small().color(p.muted));
-                                ui.add(
-                                    egui::DragValue::new(&mut panel.y_label.rotation_deg)
-                                        .range(-180.0..=180.0)
-                                        .suffix("°"),
-                                );
-                                label_font_combo(ui, "ly_font", &mut panel.y_label.font);
-                                ui.color_edit_button_srgba(&mut panel.y_label.color);
-                            });
-                            ui.weak(
-                                egui::RichText::new(
-                                    "Leave a text box blank to use the parameter name. The (linear)/(log) suffix is kept.",
-                                )
-                                .color(p.muted),
-                            );
-
-                            ui.separator();
-                            ui.label(
-                                egui::RichText::new("Plot title style (selected panel)")
-                                    .strong()
-                                    .color(p.ink),
-                            );
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("Title text:").small().color(p.muted));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut panel.title)
-                                        .id_salt("layout_panel_title")
-                                        .hint_text("Plot title")
-                                        .desired_width(140.0),
-                                );
-                                ui.label(egui::RichText::new("size:").small().color(p.muted));
-                                ui.add(egui::Slider::new(&mut panel.title_size, 4.0..=72.0));
-                            });
-                            ui.weak(
-                                egui::RichText::new(
-                                    "Leave the title text blank to use the default title.",
-                                )
-                                .color(p.muted),
-                            );
-                        }
-
-                    // Per-panel quick list (select / remove).
-                    ui.separator();
-                    let mut remove: Option<usize> = None;
-                    for (i, panel) in self.layout_panels.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            let name = self
-                                .samples
-                                .get(panel.sample)
-                                .map(|s| s.id.clone())
-                                .unwrap_or_else(|| "?".into());
-                            let label = format!(
-                                "{}. {} — {} vs {} ({})",
-                                i + 1,
-                                name,
-                                param_display_name(&self.samples[panel.sample].fcs, panel.x),
-                                param_display_name(&self.samples[panel.sample].fcs, panel.y),
-                                panel.view.label()
-                            );
-                            if ui
-                                .selectable_label(self.layout_selected == Some(i), label)
-                                .clicked()
-                            {
-                                self.layout_selected = Some(i);
-                            }
-                            if secondary_button(ui, p, "✖").clicked() {
-                                remove = Some(i);
-                            }
+                            .on_hover_text("Export scale factor");
                         });
-                    }
-                    if let Some(i) = remove {
-                        self.layout_panels.remove(i);
-                        if self.layout_selected == Some(i) {
-                            self.layout_selected = None;
-                        }
-                    }
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Click a panel to select it, drag to move, and drag its bottom-right handle to resize.",
+                        )
+                        .small()
+                        .color(p.muted),
+                    );
+                    ui.separator();
+
+                    // ---- Canvas + inspector ----
+                    ui.horizontal_top(|ui| {
+                        // Pin the canvas column. A `ScrollArea` with
+                        // `auto_shrink([false, false])` otherwise claims the
+                        // whole row and pushes the inspector off the window.
+                        // Leave room for the 276 px inspector on narrow windows
+                        // so the canvas scrolls instead of hiding it.
+                        let canvas_width = (ui.available_width() - 292.0).max(360.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(canvas_width, ui.available_height()),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                egui::ScrollArea::both()
+                                    .id_salt("layout_canvas_scroll")
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        self.layout_canvas(ui, p);
+                                    });
+                            },
+                        );
+                        ui.separator();
+
+                        // Inspector: properties of the selected panel live in
+                        // one place, instead of a long strip below the canvas
+                        // that pushed the panel list off screen.
+                        ui.vertical(|ui| {
+                            ui.set_width(276.0);
+                            ui.label(
+                                egui::RichText::new("Inspector")
+                                    .strong()
+                                    .color(p.ink),
+                            );
+                            ui.add_space(2.0);
+                            let sel = self.layout_selected;
+                            match sel.and_then(|i| self.layout_panels.get(i)) {
+                                Some(panel) => {
+                                    let sample = self
+                                        .samples
+                                        .get(panel.sample)
+                                        .map(|s| s.id.clone())
+                                        .unwrap_or_else(|| "?".into());
+                                    let x_name = self
+                                        .samples
+                                        .get(panel.sample)
+                                        .map(|s| param_display_name(&s.fcs, panel.x))
+                                        .unwrap_or_default();
+                                    let y_name = self
+                                        .samples
+                                        .get(panel.sample)
+                                        .map(|s| param_display_name(&s.fcs, panel.y))
+                                        .unwrap_or_default();
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} · {} vs {} · {}",
+                                            sample,
+                                            x_name,
+                                            y_name,
+                                            panel.view.label()
+                                        ))
+                                        .small()
+                                        .color(p.muted),
+                                    );
+                                }
+                                None => {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "No panel selected. Click a panel on the canvas or pick one below.",
+                                        )
+                                        .small()
+                                        .color(p.muted),
+                                    );
+                                }
+                            }
+                            ui.add_space(4.0);
+                            ui.separator();
+
+                            egui::ScrollArea::vertical()
+                                .id_salt("layout_inspector_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    if let Some(i) = sel
+                                        && let Some(panel) = self.layout_panels.get_mut(i)
+                                    {
+                                        ui.label(
+                                            egui::RichText::new("Panel title")
+                                                .small()
+                                                .strong()
+                                                .color(p.muted),
+                                        );
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut panel.title)
+                                                .id_salt("layout_panel_title")
+                                                .hint_text("Use the default title")
+                                                .desired_width(f32::INFINITY),
+                                        );
+                                        // Title size gets its own row; side by
+                                        // side with the text field it was wider
+                                        // than the 276 px inspector and clipped.
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new("Title size")
+                                                    .small()
+                                                    .color(p.muted),
+                                            );
+                                            ui.add(
+                                                egui::Slider::new(
+                                                    &mut panel.title_size,
+                                                    4.0..=72.0,
+                                                )
+                                                .show_value(false),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{:.0}",
+                                                    panel.title_size
+                                                ))
+                                                .small(),
+                                            );
+                                        });
+                                        ui.add_space(6.0);
+
+                                        egui::CollapsingHeader::new("Axis labels")
+                                            .default_open(true)
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    egui::RichText::new("X axis")
+                                                        .small()
+                                                        .strong()
+                                                        .color(p.muted),
+                                                );
+                                                label_text_edit(
+                                                    ui,
+                                                    "lx_text",
+                                                    &mut panel.x_label,
+                                                );
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        egui::RichText::new("Size")
+                                                            .small()
+                                                            .color(p.muted),
+                                                    );
+                                                    ui.add(
+                                                        egui::DragValue::new(
+                                                            &mut panel.x_label.size,
+                                                        )
+                                                        .range(4.0..=72.0)
+                                                        .speed(0.5),
+                                                    );
+                                                    ui.label(
+                                                        egui::RichText::new("Rotate")
+                                                            .small()
+                                                            .color(p.muted),
+                                                    );
+                                                    ui.add(
+                                                        egui::DragValue::new(
+                                                            &mut panel.x_label.rotation_deg,
+                                                        )
+                                                        .range(-180.0..=180.0)
+                                                        .suffix("°"),
+                                                    );
+                                                });
+                                                ui.horizontal(|ui| {
+                                                    label_font_combo(
+                                                        ui,
+                                                        "lx_font",
+                                                        &mut panel.x_label.font,
+                                                    );
+                                                    ui.color_edit_button_srgba(
+                                                        &mut panel.x_label.color,
+                                                    );
+                                                });
+                                                ui.add_space(6.0);
+                                                ui.label(
+                                                    egui::RichText::new("Y axis")
+                                                        .small()
+                                                        .strong()
+                                                        .color(p.muted),
+                                                );
+                                                label_text_edit(
+                                                    ui,
+                                                    "ly_text",
+                                                    &mut panel.y_label,
+                                                );
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        egui::RichText::new("Size")
+                                                            .small()
+                                                            .color(p.muted),
+                                                    );
+                                                    ui.add(
+                                                        egui::DragValue::new(
+                                                            &mut panel.y_label.size,
+                                                        )
+                                                        .range(4.0..=72.0)
+                                                        .speed(0.5),
+                                                    );
+                                                    ui.label(
+                                                        egui::RichText::new("Rotate")
+                                                            .small()
+                                                            .color(p.muted),
+                                                    );
+                                                    ui.add(
+                                                        egui::DragValue::new(
+                                                            &mut panel.y_label.rotation_deg,
+                                                        )
+                                                        .range(-180.0..=180.0)
+                                                        .suffix("°"),
+                                                    );
+                                                });
+                                                ui.horizontal(|ui| {
+                                                    label_font_combo(
+                                                        ui,
+                                                        "ly_font",
+                                                        &mut panel.y_label.font,
+                                                    );
+                                                    ui.color_edit_button_srgba(
+                                                        &mut panel.y_label.color,
+                                                    );
+                                                });
+                                                ui.label(
+                                                    egui::RichText::new(
+                                                        "Leave a text box blank to use the parameter name.",
+                                                    )
+                                                    .small()
+                                                    .color(p.muted),
+                                                );
+                                            });
+                                    }
+
+                                    ui.add_space(8.0);
+                                    ui.separator();
+                                    let panel_labels: Vec<(usize, String)> = self
+                                        .layout_panels
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, panel)| {
+                                            let sample = self
+                                                .samples
+                                                .get(panel.sample)
+                                                .map(|s| s.id.clone())
+                                                .unwrap_or_else(|| "?".into());
+                                            (
+                                                i,
+                                                format!(
+                                                    "{}. {} — {} vs {}",
+                                                    i + 1,
+                                                    sample,
+                                                    self.samples
+                                                        .get(panel.sample)
+                                                        .map(|s| param_display_name(&s.fcs, panel.x))
+                                                        .unwrap_or_default(),
+                                                    self.samples
+                                                        .get(panel.sample)
+                                                        .map(|s| param_display_name(&s.fcs, panel.y))
+                                                        .unwrap_or_default(),
+                                                ),
+                                            )
+                                        })
+                                        .collect();
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Panels ({})",
+                                            panel_labels.len()
+                                        ))
+                                        .small()
+                                        .strong()
+                                        .color(p.muted),
+                                    );
+                                    ui.add_space(2.0);
+                                    for (i, label) in panel_labels {
+                                        if ui
+                                            .selectable_label(
+                                                self.layout_selected == Some(i),
+                                                label,
+                                            )
+                                            .clicked()
+                                        {
+                                            self.layout_selected = Some(i);
+                                        }
+                                    }
+                                    if self.layout_panels.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "No panels yet — add the current plot above.",
+                                            )
+                                            .small()
+                                            .color(p.muted),
+                                        );
+                                    }
+                                });
+                        });
+                    });
                 });
             });
         self.layout_open = open;
@@ -8150,7 +8933,7 @@ fn gate_tree_ui(
         // clicking the plot until the user selects it explicitly.
         let covered = children[node].iter().any(|&c| c > node);
 
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             ui.add_space((depth as f32) * 12.0);
             let swatch = egui::Frame::none()
                 .fill(gate.color)
@@ -8159,29 +8942,45 @@ fn gate_tree_ui(
             swatch.show(ui, |ui| {
                 ui.label(" ");
             });
-            let mut label = format!(
-                "{}  [{}]  {} ({})",
-                gate.name,
-                gate.kind.label(),
-                count,
-                pct_label
-            );
-            if covered {
-                label.push_str("  [overlapped]");
-            }
-            if ui.selectable_label(selected == Some(node), label).clicked() {
+            let response = ui
+                .selectable_label(selected == Some(node), gate.name.clone())
+                .on_hover_text(format!(
+                    "{} · {count} events · {pct_label}{}",
+                    gate.kind.label(),
+                    if covered {
+                        " · covered by another gate"
+                    } else {
+                        ""
+                    }
+                ));
+            if response.clicked() {
                 actions.push(TreeAction::Select(node));
             }
-            if ui
-                .small_button("↗")
-                .on_hover_text("Show in detached window")
-                .clicked()
-            {
-                actions.push(TreeAction::Popout(node));
-            }
-            if ui.small_button("✖").on_hover_text("Delete gate").clicked() {
-                actions.push(TreeAction::Remove(node));
-            }
+            // Count + a single overflow menu replace the two per-row icon
+            // buttons, keeping long gate hierarchies easy to scan.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.menu_button("⋯", |ui| {
+                    if ui.button("Open detached window").clicked() {
+                        ui.close_menu();
+                        actions.push(TreeAction::Popout(node));
+                    }
+                    if ui
+                        .button(
+                            egui::RichText::new("Delete gate")
+                                .color(egui::Color32::from_rgb(220, 80, 80)),
+                        )
+                        .clicked()
+                    {
+                        ui.close_menu();
+                        actions.push(TreeAction::Remove(node));
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(format!("{count}"))
+                        .small()
+                        .color(ui.visuals().weak_text_color()),
+                );
+            });
         });
 
         for &child in &children[node] {
@@ -8605,74 +9404,314 @@ impl FlowersApp {
         }
 
         // ----- Table editor window -----
-        // Visible window that lists the computed statistics as a table and
-        // exports them, so users have an explicit way to see / export the
-        // per-population data instead of hunting through plots.
+        // A genuine multi-population table: one row per parameter/statistic
+        // pair, one column per population. The scope and parameter selectors
+        // keep large experiments readable, and the header groups the only two
+        // window commands (export and close) instead of leaving them at the
+        // bottom of a long scroll.
         if self.table_open {
             let p = self.palette();
+            let mut open = self.table_open;
+            let mut close_requested = false;
+            let screen = ctx.screen_rect().size();
+            let default_size = egui::vec2(
+                (screen.x - 120.0).clamp(760.0, 980.0),
+                (screen.y - 160.0).clamp(460.0, 620.0),
+            );
             egui::Window::new("Table Editor")
+                .open(&mut open)
                 .collapsible(false)
                 .resizable(true)
+                .default_size(default_size)
+                .max_size(egui::vec2(screen.x - 40.0, screen.y - 80.0))
                 .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.heading("Table Editor");
-                    ui.add_space(4.0);
-                    let profiles = self.stats_panel_profiles();
-                    match profiles.first() {
-                        Some(profile) => {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("Population:").strong());
-                                ui.label(&profile.name);
+                    card_frame(p).show(ui, |ui| {
+                        let mut profiles = self.table_profiles();
+                        let param_options: Vec<(usize, String)> = self
+                            .current_fcs()
+                            .map(|fcs| {
+                                (0..fcs.parameters.len())
+                                    .map(|i| (i, param_display_name(fcs, i)))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let filter_name = self
+                            .current_fcs()
+                            .and_then(|fcs| {
+                                self.table_parameter
+                                    .and_then(|i| fcs.parameters.get(i))
+                                    .map(|param| param.name.clone())
+                            });
+
+                        // ---- Grouped header: filters on the left, window
+                        // actions on the right ----
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
                                 ui.label(
-                                    egui::RichText::new(format!("{} events", profile.count))
-                                        .small()
-                                        .color(p.muted),
+                                    egui::RichText::new("Statistics table")
+                                        .strong()
+                                        .size(17.0)
+                                        .color(p.ink),
+                                );
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Rows are parameter/statistic pairs; columns are populations.",
+                                    )
+                                    .small()
+                                    .color(p.muted),
                                 );
                             });
-                            ui.add_space(6.0);
-                            statistics_table_ui(ui, p, &profile.stats);
-                        }
-                        None => {
-                            ui.label(
-                                egui::RichText::new(
-                                    "Load an FCS file to populate the table with statistics.",
-                                )
-                                .small()
-                                .color(p.muted),
+                            // Plain buttons in a right-to-left layout: they keep
+                            // their natural width and sit at the right edge.
+                            // `toolbar_group` would stretch to fill the row.
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if primary_button(ui, p, "Export CSV…").clicked() {
+                                            let sample_name = self
+                                                .current_sample
+                                                .and_then(|i| self.samples.get(i))
+                                                .map(|s| s.id.clone())
+                                                .unwrap_or_else(|| "sample".to_string());
+                                            // Export exactly what the filters show.
+                                            let mut exported = profiles.clone();
+                                            if let Some(name) = &filter_name {
+                                                for profile in &mut exported {
+                                                    profile
+                                                        .stats
+                                                        .retain(|row| &row.parameter == name);
+                                                }
+                                            }
+                                            let rows = statistics_rows(&sample_name, &exported);
+                                            if let Some(path) = rfd::FileDialog::new()
+                                                .add_filter("CSV", &["csv"])
+                                                .set_file_name("statistics.csv")
+                                                .save_file()
+                                            {
+                                                if let Err(e) =
+                                                    write_statistics_csv(&path, &rows)
+                                                {
+                                                    self.set_status(format!(
+                                                        "Export failed: {e}"
+                                                    ));
+                                                } else {
+                                                    self.set_status(format!(
+                                                        "Exported {} statistics rows to {}",
+                                                        rows.len(),
+                                                        path.display()
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    if secondary_button(ui, p, "Close").clicked() {
+                                        close_requested = true;
+                                    }
+                                },
                             );
-                        }
-                    }
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Export statistics CSV").clicked() {
-                            let sample_name = self
-                                .current_sample
-                                .map(|i| self.samples[i].id.clone())
-                                .unwrap_or_else(|| "sample".to_string());
-                            let profiles = self.stats_panel_profiles();
-                            let rows = statistics_rows(&sample_name, &profiles);
-                            if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("CSV", &["csv"])
-                                .set_file_name("statistics.csv")
-                                .save_file()
-                            {
-                                if let Err(e) = write_statistics_csv(&path, &rows) {
-                                    self.set_status(format!("Export failed: {e}"));
-                                } else {
-                                    self.set_status(format!(
-                                        "Exported {} statistics rows to {}",
-                                        rows.len(),
-                                        path.display()
-                                    ));
+                        });
+                        ui.separator();
+
+                        // ---- Scope + parameter filters ----
+                        ui.horizontal_wrapped(|ui| {
+                            toolbar_group(ui, p, "Show", |ui| {
+                                egui::ComboBox::new("table_scope", "")
+                                    .selected_text(self.table_scope.label())
+                                    .width(150.0)
+                                    .show_ui(ui, |ui| {
+                                        for scope in [
+                                            TableScope::AllPopulations,
+                                            TableScope::SelectedPopulation,
+                                        ] {
+                                            ui.selectable_value(
+                                                &mut self.table_scope,
+                                                scope,
+                                                scope.label(),
+                                            );
+                                        }
+                                    });
+                            });
+                            ui.add_space(4.0);
+                            toolbar_group(ui, p, "Parameter", |ui| {
+                                egui::ComboBox::new("table_parameter", "")
+                                    .selected_text(
+                                        self.table_parameter
+                                            .and_then(|i| param_options.get(i))
+                                            .map(|(_, name)| name.clone())
+                                            .unwrap_or_else(|| "All parameters".to_string()),
+                                    )
+                                    .width(170.0)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.table_parameter,
+                                            None,
+                                            "All parameters",
+                                        );
+                                        for (i, name) in &param_options {
+                                            ui.selectable_value(
+                                                &mut self.table_parameter,
+                                                Some(*i),
+                                                name,
+                                            );
+                                        }
+                                    });
+                            });
+                        });
+
+                        // Narrow the columns to the chosen scope. Profile 0 is
+                        // always "All events"; gate `i` is profile `i + 1`.
+                        if self.table_scope == TableScope::SelectedPopulation {
+                            match self.selected_gate {
+                                Some(i) if i + 1 < profiles.len() => {
+                                    profiles = vec![profiles.remove(i + 1)];
+                                }
+                                _ => {
+                                    profiles.clear();
                                 }
                             }
                         }
-                        if ui.button("Close").clicked() {
-                            self.table_open = false;
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Showing {} population column(s)",
+                                profiles.len()
+                            ))
+                            .small()
+                            .color(p.muted),
+                        );
+
+                        ui.add_space(6.0);
+
+                        if profiles.is_empty() {
+                            // Useful empty state: explain both why the table is
+                            // empty and how to fill it.
+                            egui::Frame::none()
+                                .fill(p.soft)
+                                .stroke(egui::Stroke::new(1.0_f32, p.border))
+                                .rounding(8.0)
+                                .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            if self.current_fcs().is_some() {
+                                                "Select a population in the Gates card, or switch the scope to All populations."
+                                            } else {
+                                                "No data yet. Load an FCS file to fill this table automatically."
+                                            },
+                                        )
+                                        .color(p.muted),
+                                    );
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Every loaded sample gets one column per population; no manual setup required.",
+                                        )
+                                        .small()
+                                        .color(p.muted),
+                                    );
+                                });
+                        } else {
+                            // Rows are the union of statistic keys, keeping the
+                            // order of the first profile so related statistics
+                            // stay together.
+                            let mut row_keys: Vec<(String, crate::statistics::Statistic)> =
+                                Vec::new();
+                            for profile in &profiles {
+                                for stat in &profile.stats {
+                                    let key =
+                                        (stat.parameter.clone(), stat.statistic.clone());
+                                    if !row_keys.contains(&key) {
+                                        row_keys.push(key);
+                                    }
+                                }
+                            }
+                            if let Some(name) = &filter_name {
+                                row_keys.retain(|(parameter, _)| parameter == name);
+                            }
+
+                            let columns = profiles.len() + 2;
+                            let table_height =
+                                (ui.ctx().screen_rect().height() * 0.52).clamp(200.0, 520.0);
+                            // Spread the columns across the window, but keep a
+                            // sane minimum: using the full available width here
+                            // fed back into the window's auto-size and made the
+                            // editor expand to the screen edge.
+                            let min_col_width =
+                                ((ui.available_width() - 40.0) / columns as f32).clamp(90.0, 220.0);
+                            egui::ScrollArea::both()
+                                .auto_shrink([false, false])
+                                .max_height(table_height)
+                                .show(ui, |ui| {
+                                    egui::Grid::new("multi_population_table")
+                                        .striped(true)
+                                        .num_columns(columns)
+                                        .min_col_width(min_col_width)
+                                        .spacing([16.0, 5.0])
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new("Parameter")
+                                                    .strong()
+                                                    .color(p.muted),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new("Statistic")
+                                                    .strong()
+                                                    .color(p.muted),
+                                            );
+                                            for profile in &profiles {
+                                                ui.vertical(|ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(&profile.name)
+                                                            .strong()
+                                                            .color(p.ink),
+                                                    );
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "{} events",
+                                                            profile.count
+                                                        ))
+                                                        .small()
+                                                        .color(p.muted),
+                                                    );
+                                                });
+                                            }
+                                            ui.end_row();
+
+                                            for (parameter, statistic) in &row_keys {
+                                                ui.label(
+                                                    egui::RichText::new(parameter).small(),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(
+                                                        crate::statistics::statistic_label(
+                                                            statistic,
+                                                        ),
+                                                    )
+                                                    .small()
+                                                    .color(p.muted),
+                                                );
+                                                for profile in &profiles {
+                                                    let value = profile
+                                                        .stats
+                                                        .iter()
+                                                        .find(|row| {
+                                                            &row.parameter == parameter
+                                                                && &row.statistic == statistic
+                                                        })
+                                                        .map(|row| {
+                                                            format_stat_value(row.value)
+                                                        })
+                                                        .unwrap_or_else(|| "—".to_string());
+                                                    ui.monospace(value);
+                                                }
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
                         }
                     });
                 });
+            self.table_open = open && !close_requested;
         }
 
         // ----- Quit confirmation -----
@@ -8993,44 +10032,52 @@ impl FlowersApp {
                     });
 
                     // Settings dropdown.
-                    ui.menu_button("Settings", |ui| {
-                        ui.label("Theme:");
+                    ui.menu_button("View", |ui| {
+                        ui.label(egui::RichText::new("Theme").small().color(p.muted));
                         for t in [Theme::Dark, Theme::Light] {
                             if ui.selectable_label(self.theme == t, t.label()).clicked() {
                                 ui.close_menu();
                                 self.theme = t;
                             }
                         }
+                        ui.separator();
+                        if ui
+                            .selectable_label(self.population_grid, "All populations grid")
+                            .on_hover_text(
+                                "Show every population as a plot in the main window instead of \
+                                 opening detached windows",
+                            )
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            self.population_grid = !self.population_grid;
+                        }
                     });
 
-                    // Standalone editor panels, grouped together. Statistics,
-                    // Table and Layout are the three dockable editor tools, so
-                    // they live next to each other after the menus.
-                    ui.separator();
-                    if ui.button("Statistics Panel…").clicked() {
-                        self.open_stats_panel();
-                    }
-                    if ui.button("Table Editor…").clicked() {
-                        self.table_open = true;
-                    }
-                    if ui.button("Layout Editor").clicked() {
-                        self.layout_open = true;
-                    }
-
-                    ui.separator();
-                    if ui
-                        .selectable_label(self.population_grid, "All populations")
-                        .on_hover_text(
-                            "Show every population as a plot in the main window instead of \
-                             opening detached windows",
-                        )
-                        .clicked()
-                    {
-                        self.population_grid = !self.population_grid;
-                    }
-
-                    ui.separator();
-                    ui.label("flowers — flow cytometry analysis");
+                    // Editor tools are one labelled group rather than three
+                    // loose buttons. The active window is highlighted so the
+                    // toolbar also shows what is already open.
+                    ui.add_space(4.0);
+                    toolbar_group(ui, p, "Tools", |ui| {
+                        if tool_button(ui, p, "Statistics", self.stats_panel_open)
+                            .on_hover_text("Open the statistics panel")
+                            .clicked()
+                        {
+                            self.open_stats_panel();
+                        }
+                        if tool_button(ui, p, "Table", self.table_open)
+                            .on_hover_text("Open the statistics table editor")
+                            .clicked()
+                        {
+                            self.table_open = true;
+                        }
+                        if tool_button(ui, p, "Layout", self.layout_open)
+                            .on_hover_text("Open the figure layout editor")
+                            .clicked()
+                        {
+                            self.layout_open = true;
+                        }
+                    });
                 });
             });
 
@@ -9045,10 +10092,11 @@ impl FlowersApp {
             .show(ctx, |ui| {
                 // The sidebar can grow past the window (many samples / gates /
                 // options), so keep it scrollable instead of clipping content.
-                // `auto_shrink` disabled keeps the panel's reported width equal
-                // to its pinned 260 px even when a long sample/gate row would
-                // otherwise make the frame wider and squeeze the central plot.
-                egui::ScrollArea::both()
+                // Vertical-only is deliberate: a horizontal scroll area hands
+                // its children an unbounded width, so every hint label ran off
+                // the side instead of wrapping. `auto_shrink` disabled keeps the
+                // panel's reported width equal to its pinned 260 px.
+                egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                     // --- Samples card ---
@@ -9060,7 +10108,7 @@ impl FlowersApp {
                                     .color(p.muted),
                             );
                         });
-                        section_label(ui, p, "FCS files in this workspace");
+                        section_label(ui, p, "In this workspace");
                         ui.add_space(6.0);
 
                         // Import button.
@@ -9126,10 +10174,13 @@ impl FlowersApp {
                             ui.label(egui::RichText::new("(none)").color(p.muted).small());
                         }
                         ui.add_space(8.0);
-                        section_label(
-                            ui,
-                            p,
-                            "Click a sample to make it active. New gates apply to all samples.",
+                        ui.label(
+                            egui::RichText::new("Click a sample to make it active.")
+                                .small()
+                                .color(p.muted),
+                        )
+                        .on_hover_text(
+                            "New gates are shared with every sample that has “apply gates” checked.",
                         );
                     });
 
@@ -9144,7 +10195,7 @@ impl FlowersApp {
                                     .color(p.muted),
                             );
                         });
-                        section_label(ui, p, "Click a population to work inside it");
+                        section_label(ui, p, "Click a population to select it");
                         ui.add_space(6.0);
 
                         let total = self.current_fcs().map(|f| f.event_count).unwrap_or(0);
@@ -9181,10 +10232,13 @@ impl FlowersApp {
 
                     ui.add_space(12.0);
 
-                    // --- Controls card (plot parameters + gating) ---
+                    // --- Plot setup card (channels, axes, appearance) ---
+                    // Drawing and editing actions live in the plot toolbar and
+                    // the gate editor; this card only changes what is drawn, so
+                    // it stays short and scannable.
                     card_frame(p).show(ui, |ui| {
-                        card_head(ui, p, "Controls", |_| {});
-                        section_label(ui, p, "Plot parameters & gating");
+                        card_head(ui, p, "Plot setup", |_| {});
+                        section_label(ui, p, "Channels");
                         ui.add_space(6.0);
 
                         let Some(fcs) = self.current_fcs() else {
@@ -9198,283 +10252,143 @@ impl FlowersApp {
                         let names: Vec<String> = (0..fcs.parameters.len())
                             .map(|i| param_display_name(fcs, i))
                             .collect();
-                        let events = fcs.event_count;
 
-                        egui::ComboBox::new("x_param", "X")
-                            .selected_text(
-                                self.x_param
-                                    .map(|i| names[i].clone())
-                                    .unwrap_or_else(|| "Select X".to_string()),
-                            )
-                            .show_ui(ui, |ui| {
-                                for (i, name) in names.iter().enumerate() {
-                                    if ui
-                                        .selectable_value(&mut self.x_param, Some(i), name.clone())
-                                        .changed()
-                                    {
+                        // Channels are one compact bordered group instead of
+                        // two free-floating dropdowns.
+                        egui::Frame::none()
+                            .fill(p.soft)
+                            .stroke(egui::Stroke::new(1.0_f32, p.border))
+                            .rounding(8.0)
+                            .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("X")
+                                            .small()
+                                            .strong()
+                                            .color(p.muted),
+                                    );
+                                    let mut x = self.x_param;
+                                    egui::ComboBox::new("x_param", "")
+                                        .selected_text(
+                                            x.map(|i| names.get(i).cloned().unwrap_or_default())
+                                                .unwrap_or_else(|| "Select X".to_string()),
+                                        )
+                                        .width(150.0)
+                                        .show_ui(ui, |ui| {
+                                            for (i, name) in names.iter().enumerate() {
+                                                ui.selectable_value(&mut x, Some(i), name.clone());
+                                            }
+                                        });
+                                    if x != self.x_param {
+                                        self.x_param = x;
                                         self.update_plot_points();
                                     }
-                                }
-                            });
-                        egui::ComboBox::new("y_param", "Y")
-                            .selected_text(
-                                self.y_param
-                                    .map(|i| names[i].clone())
-                                    .unwrap_or_else(|| "Select Y".to_string()),
-                            )
-                            .show_ui(ui, |ui| {
-                                for (i, name) in names.iter().enumerate() {
-                                    if ui
-                                        .selectable_value(&mut self.y_param, Some(i), name.clone())
-                                        .changed()
-                                    {
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Y")
+                                            .small()
+                                            .strong()
+                                            .color(p.muted),
+                                    );
+                                    let mut y = self.y_param;
+                                    egui::ComboBox::new("y_param", "")
+                                        .selected_text(
+                                            y.map(|i| names.get(i).cloned().unwrap_or_default())
+                                                .unwrap_or_else(|| "Select Y".to_string()),
+                                        )
+                                        .width(150.0)
+                                        .show_ui(ui, |ui| {
+                                            for (i, name) in names.iter().enumerate() {
+                                                ui.selectable_value(&mut y, Some(i), name.clone());
+                                            }
+                                        });
+                                    if y != self.y_param {
+                                        self.y_param = y;
                                         self.update_plot_points();
                                     }
+                                });
+                                if self.x_param.is_some()
+                                    && self.y_param.is_some()
+                                    && secondary_button(ui, p, "Swap X / Y")
+                                        .on_hover_text("Swap the horizontal and vertical channels")
+                                        .clicked()
+                                {
+                                    std::mem::swap(&mut self.x_param, &mut self.y_param);
+                                    self.update_plot_points();
                                 }
                             });
 
-                        if self.x_param.is_some() && self.y_param.is_some() {
-                            ui.add_space(4.0);
-                            ui.label(
-                                egui::RichText::new(format!("Events: {events}"))
-                                    .small()
-                                    .color(p.muted),
-                            );
+                        ui.add_space(8.0);
+                        section_label(ui, p, "Axis scales");
+                        let x_action = axis_scale_row(ui, "main", "X", &mut self.x_scale);
+                        let y_action = axis_scale_row(ui, "main", "Y", &mut self.y_scale);
+                        if x_action == AxisAction::Rescale || y_action == AxisAction::Rescale {
+                            // A transform change keeps the old span in the new
+                            // space; fit both axes so the plot stays readable.
+                            self.auto_x();
+                            self.auto_y();
+                        }
+                        // One Fit button for both axes, instead of a duplicate
+                        // button on each row that both did the same thing.
+                        if secondary_button(ui, p, "Fit axes")
+                            .on_hover_text("Fit both ranges to the data")
+                            .clicked()
+                        {
+                            self.auto_x();
+                            self.auto_y();
                         }
 
-                        ui.add_space(6.0);
-                        ui.separator();
                         ui.add_space(4.0);
-                        ui.collapsing("Axis options", |ui| {
-                            // Primary scale choices for each axis.
-                            ui.horizontal(|ui| {
-                                ui.label("X scale:");
-                                for scale in AxisScale::primary() {
-                                    if ui
-                                        .selectable_label(self.x_scale == scale, scale.label())
-                                        .clicked()
-                                    {
-                                        self.x_scale = scale;
-                                        self.auto_x();
-                                    }
-                                }
-                            });
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.label("X range:");
-                                let span = (self.x_range.1 - self.x_range.0).abs().max(1.0);
-                                ui.add(range_drag_value(&mut self.x_range.0, span));
-                                if ui.small_button("−").on_hover_text("Decrease X minimum").clicked() {
-                                    adjust_axis_bound(&mut self.x_range, &self.x_scale, true, -0.05);
-                                }
-                                if ui.small_button("+").on_hover_text("Increase X minimum").clicked() {
-                                    adjust_axis_bound(&mut self.x_range, &self.x_scale, true, 0.05);
-                                }
-                                ui.add(range_drag_value(&mut self.x_range.1, span));
-                                if ui.small_button("−").on_hover_text("Decrease X maximum").clicked() {
-                                    adjust_axis_bound(&mut self.x_range, &self.x_scale, false, -0.05);
-                                }
-                                if ui.small_button("+").on_hover_text("Increase X maximum").clicked() {
-                                    adjust_axis_bound(&mut self.x_range, &self.x_scale, false, 0.05);
-                                }
-                                if ui.small_button("−").on_hover_text("Zoom X out").clicked() {
-                                    zoom_axis_range(&mut self.x_range, &self.x_scale, 1.25);
-                                }
-                                if ui.small_button("+").on_hover_text("Zoom X in").clicked() {
-                                    zoom_axis_range(&mut self.x_range, &self.x_scale, 0.8);
-                                }
-                                if ui
-                                    .small_button("Auto")
-                                    .on_hover_text("Fit X to data")
-                                    .clicked()
-                                {
-                                    self.auto_x();
-                                }
-                            });
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.label("Y scale:");
-                                for scale in AxisScale::primary() {
-                                    if ui
-                                        .selectable_label(self.y_scale == scale, scale.label())
-                                        .clicked()
-                                    {
-                                        self.y_scale = scale;
-                                        self.auto_y();
-                                    }
-                                }
-                            });
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.label("Y range:");
-                                let span = (self.y_range.1 - self.y_range.0).abs().max(1.0);
-                                ui.add(range_drag_value(&mut self.y_range.0, span));
-                                if ui.small_button("−").on_hover_text("Decrease Y minimum").clicked() {
-                                    adjust_axis_bound(&mut self.y_range, &self.y_scale, true, -0.05);
-                                }
-                                if ui.small_button("+").on_hover_text("Increase Y minimum").clicked() {
-                                    adjust_axis_bound(&mut self.y_range, &self.y_scale, true, 0.05);
-                                }
-                                ui.add(range_drag_value(&mut self.y_range.1, span));
-                                if ui.small_button("−").on_hover_text("Decrease Y maximum").clicked() {
-                                    adjust_axis_bound(&mut self.y_range, &self.y_scale, false, -0.05);
-                                }
-                                if ui.small_button("+").on_hover_text("Increase Y maximum").clicked() {
-                                    adjust_axis_bound(&mut self.y_range, &self.y_scale, false, 0.05);
-                                }
-                                if ui.small_button("−").on_hover_text("Zoom Y out").clicked() {
-                                    zoom_axis_range(&mut self.y_range, &self.y_scale, 1.25);
-                                }
-                                if ui.small_button("+").on_hover_text("Zoom Y in").clicked() {
-                                    zoom_axis_range(&mut self.y_range, &self.y_scale, 0.8);
-                                }
-                                if ui
-                                    .small_button("Auto")
-                                    .on_hover_text("Fit Y to data")
-                                    .clicked()
-                                {
-                                    self.auto_y();
-                                }
-                            });
-                            ui.add_space(6.0);
-                            ui.collapsing("Advanced options", |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label("X scale:");
-                                    for scale in AxisScale::all() {
-                                        if scale.is_linear() || scale == AxisScale::Log {
-                                            continue;
-                                        }
-                                        if ui
-                                            .selectable_label(self.x_scale == scale, scale.label())
-                                            .clicked()
-                                        {
-                                            self.x_scale = scale;
-                                            self.auto_x();
-                                        }
-                                    }
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("Y scale:");
-                                    for scale in AxisScale::all() {
-                                        if scale.is_linear() || scale == AxisScale::Log {
-                                            continue;
-                                        }
-                                        if ui
-                                            .selectable_label(self.y_scale == scale, scale.label())
-                                            .clicked()
-                                        {
-                                            self.y_scale = scale;
-                                            self.auto_y();
-                                        }
-                                    }
-                                });
-                            });
-
-                            ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new("Custom lookup transform (T3)").small().color(p.muted),
+                        ui.collapsing("Fine-tune axis ranges", |ui| {
+                            let x_data = self.x_data_range;
+                            let y_data = self.y_data_range;
+                            let x_scale = self.x_scale.clone();
+                            let y_scale = self.y_scale.clone();
+                            let xa = axis_range_row(
+                                ui,
+                                p,
+                                "X",
+                                &mut self.x_range,
+                                &x_scale,
+                                x_data,
                             );
-                            ui.horizontal(|ui| {
-                                if ui.button("Load lookup table…").clicked() {
-                                    match self.open_lookup_loader() {
-                                        Ok(points) => {
-                                            let applied = self.apply_lookup_to_both();
-                                            if applied {
-                                                self.set_status(format!(
-                                                    "Loaded {points} calibration points; lookup applied to X and Y"
-                                                ));
-                                            }
-                                        }
-                                        Err(message) => self.lookup_message = message,
-                                    }
-                                }
-                                let save_clicked = ui.button("Save lookup table…").clicked()
-                                    && !self.lookup_table.x().is_empty();
-                                if save_clicked
-                                    && let Some(path) = rfd::FileDialog::new()
-                                        .add_filter("CSV", &["csv"])
-                                        .set_file_name("lookup.csv")
-                                        .save_file()
-                                        && let Err(message) = self.save_lookup(&path) {
-                                            self.lookup_message = message;
-                                        }
-                                if ui.button("Clear lookup").clicked() {
-                                    self.clear_lookup();
-                                }
-                            });
-                            if !self.lookup_table.x().is_empty() {
-                                let scale_is_lookup = self.x_scale == self.lookup_table.to_scale()
-                                    || self.y_scale == self.lookup_table.to_scale();
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "lookup table: {} points (source: {})",
-                                        self.lookup_table.x().len(),
-                                        self.lookup_source.clone().unwrap_or_else(|| "in memory".to_string())
-                                    ))
-                                    .small()
-                                    .color(p.muted),
-                                );
-                                if scale_is_lookup {
-                                    ui.label(egui::RichText::new("Active on axis: X and/or Y").small());
-                                }
-                            }
-                            if !self.lookup_message.is_empty() {
-                                ui.weak(&self.lookup_message);
-                            }
-
-                            ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new("Autorange rules (T5)").small().color(p.muted),
+                            let ya = axis_range_row(
+                                ui,
+                                p,
+                                "Y",
+                                &mut self.y_range,
+                                &y_scale,
+                                y_data,
                             );
-                            ui.horizontal(|ui| {
-                                if ui.button("Add autorange rule").clicked() {
-                                    self.add_autorange_rule();
-                                }
-                                if ui
-                                    .button("Remove selected rule")
-                                    .on_hover_text("Remove the selected automatic autorange rule")
-                                    .clicked()
-                                    && !self.autorange_rules.is_empty()
-                                {
-                                    let last = self.autorange_rules.len() - 1;
-                                    self.remove_autorange_rule(last);
-                                }
-                            });
-                            for i in 0..self.autorange_rules.len() {
-                                let summary = format!(
-                                    "{}: {} ({}: {})",
-                                    self.autorange_rules[i].name,
-                                    self.autorange_rules[i].matcher_label(),
-                                    self.autorange_rules[i].limit.label(),
-                                    self.autorange_rules[i].priority
-                                );
-                                ui.horizontal(|ui| {
-                                    ui.checkbox(&mut self.autorange_rules[i].enabled, "");
-                                    ui.label(egui::RichText::new(summary).small());
-                                });
+                            if xa == AxisAction::AutoRange {
+                                self.x_range = normalize_span(x_data.0, x_data.1);
+                            }
+                            if ya == AxisAction::AutoRange {
+                                self.y_range = normalize_span(y_data.0, y_data.1);
                             }
                         });
 
-                        ui.add_space(4.0);
-                        if secondary_button(ui, p, "Compensation…")
-                            .on_hover_text("Load a spillover matrix and apply it to the data")
-                            .clicked()
-                        {
-                            self.open_compensation();
-                        }
-
-                        ui.collapsing("Point & view options", |ui| {
+                        ui.add_space(8.0);
+                        section_label(ui, p, "Appearance");
+                        // Keep the colour controls and the view-mode selector on
+                        // separate rows. Side by side they were wider than the
+                        // 260 px sidebar, which grew the whole card and clipped
+                        // the view mode and the hint below it.
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new("Colour").small().color(p.muted));
+                            ui.color_edit_button_srgba(&mut self.point_color);
+                            ui.add_space(4.0);
+                            ui.checkbox(&mut self.gradient, "Density gradient");
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new("View").small().color(p.muted));
+                            view_mode_combo(ui, "main_view", &mut self.view_mode);
+                        });
+                        if matches!(self.view_mode, ViewMode::Pseudocolor | ViewMode::Zebra) {
                             ui.horizontal(|ui| {
-                                ui.label("Dot colour:");
-                                ui.color_edit_button_srgba(&mut self.point_color);
-                            });
-                            ui.checkbox(&mut self.gradient, "Density gradient layering");
-                            ui.checkbox(
-                                &mut self.overlay_populations,
-                                "Overlay other populations",
-                            );
-                            ui.horizontal(|ui| {
-                                ui.label("Density map:");
+                                ui.label(egui::RichText::new("Map").small().color(p.muted));
                                 egui::ComboBox::new("density_map", "")
                                     .selected_text(self.density_map.label())
                                     .show_ui(ui, |ui| {
@@ -9487,14 +10401,25 @@ impl FlowersApp {
                                         }
                                     });
                             });
+                        }
+                        if matches!(self.view_mode, ViewMode::Contour) {
+                            ui.add(
+                                egui::Slider::new(&mut self.contour_levels, 3..=100)
+                                    .text("contour levels"),
+                            );
+                        }
+
+                        ui.add_space(4.0);
+                        ui.collapsing("More plot & graph options", |ui| {
+                            ui.checkbox(
+                                &mut self.overlay_populations,
+                                "Overlay other populations",
+                            );
                             ui.add(
                                 egui::Slider::new(&mut self.gate_line_width, 0.5..=6.0)
                                     .text("gate line width"),
                             );
-                            ui.checkbox(
-                                &mut self.show_median_cross,
-                                "Median-cross overlay",
-                            );
+                            ui.checkbox(&mut self.show_median_cross, "Median-cross overlay");
                             ui.checkbox(&mut self.magnetic_snap, "Magnetic snapping");
                             if self.magnetic_snap {
                                 ui.add(
@@ -9536,32 +10461,6 @@ impl FlowersApp {
                                     "Show excluded parent events",
                                 );
                             });
-                            ui.horizontal(|ui| {
-                                ui.label("View:");
-                                for mode in [
-                                    ViewMode::Dots,
-                                    ViewMode::Contour,
-                                    ViewMode::Histogram,
-                                    ViewMode::Pseudocolor,
-                                    ViewMode::Zebra,
-                                ] {
-                                    if ui
-                                        .selectable_label(self.view_mode == mode, mode.label())
-                                        .clicked()
-                                    {
-                                        self.view_mode = mode;
-                                    }
-                                }
-                            });
-                            if matches!(self.view_mode, ViewMode::Contour) {
-                                ui.add(
-                                    egui::Slider::new(&mut self.contour_levels, 3..=100)
-                                        .text("contour levels"),
-                                );
-                            }
-                        });
-
-                        ui.collapsing("Graph controls", |ui| {
                             ui.add(
                                 egui::Slider::new(&mut self.plot_smoothing, 0.0..=1.0)
                                     .text("density smoothing"),
@@ -9624,93 +10523,161 @@ impl FlowersApp {
                                 &mut self.transpose,
                                 "Transpose X/Y axes (display only)",
                             );
-                            ui.horizontal(|ui| {
-                                ui.label("Y range:");
-                                let mut changed = false;
-                                changed |= ui
-                                    .add(
-                                        egui::DragValue::new(&mut self.y_range.0)
-                                            .speed((self.y_data_range.1 - self.y_data_range.0).abs().max(1.0) / 100.0),
-                                    )
-                                    .changed();
-                                ui.label("to");
-                                changed |= ui
-                                    .add(
-                                        egui::DragValue::new(&mut self.y_range.1)
-                                            .speed((self.y_data_range.1 - self.y_data_range.0).abs().max(1.0) / 100.0),
-                                    )
-                                    .changed();
-                                if changed && self.y_range.0 > self.y_range.1 {
-                                    std::mem::swap(&mut self.y_range.0, &mut self.y_range.1);
-                                }
-                                if ui.small_button("Auto").on_hover_text("Fit Y to the data").clicked() {
-                                    self.y_range = normalize_span(
-                                        self.y_data_range.0,
-                                        self.y_data_range.1,
-                                    );
-                                }
-                            });
                         });
 
-                        ui.add_space(6.0);
-                        ui.separator();
                         ui.add_space(4.0);
-                        ui.label(egui::RichText::new("New gate type").small().color(p.muted));
-                        for gt in NewGateType::ALL {
-                            ui.radio_value(&mut self.new_gate_type, gt, gt.label());
-                        }
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            if primary_button(ui, p, "+ Add Gate").clicked() {
-                                self.add_default_gate();
-                            }
-                            if secondary_button(ui, p, "Remove selected").clicked()
-                                && let Some(i) = self.selected_gate
-                            {
-                                self.remove_gate(i);
-                            }
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            let selected = self.selected_gate;
-                            if secondary_button(ui, p, "Copy")
-                                .on_hover_text("Copy the selected gate (Ctrl+C)")
-                                .clicked()
-                                && let Some(i) = selected
-                                && let Some(json) = self.copy_gate(i) {
-                                    ui.ctx().copy_text(json);
+                        ui.collapsing("Lookup & autorange (advanced)", |ui| {
+                            ui.label(
+                                egui::RichText::new("Custom lookup transform")
+                                    .small()
+                                    .color(p.muted),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Load lookup table…").clicked() {
+                                    match self.open_lookup_loader() {
+                                        Ok(points) => {
+                                            let applied = self.apply_lookup_to_both();
+                                            if applied {
+                                                self.set_status(format!(
+                                                    "Loaded {points} calibration points; lookup applied to X and Y"
+                                                ));
+                                            }
+                                        }
+                                        Err(message) => self.lookup_message = message,
+                                    }
                                 }
-                            if secondary_button(ui, p, "Paste")
-                                .on_hover_text("Paste as a sibling (Ctrl+V)")
-                                .clicked()
-                            {
-                                self.paste_gate();
+                                let save_clicked = ui.button("Save lookup table…").clicked()
+                                    && !self.lookup_table.x().is_empty();
+                                if save_clicked
+                                    && let Some(path) = rfd::FileDialog::new()
+                                        .add_filter("CSV", &["csv"])
+                                        .set_file_name("lookup.csv")
+                                        .save_file()
+                                    && let Err(message) = self.save_lookup(&path)
+                                {
+                                    self.lookup_message = message;
+                                }
+                                if ui.button("Clear lookup").clicked() {
+                                    self.clear_lookup();
+                                }
+                            });
+                            if !self.lookup_table.x().is_empty() {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "lookup table: {} points (source: {})",
+                                        self.lookup_table.x().len(),
+                                        self.lookup_source
+                                            .clone()
+                                            .unwrap_or_else(|| "in memory".to_string())
+                                    ))
+                                    .small()
+                                    .color(p.muted),
+                                );
                             }
-                            if secondary_button(ui, p, "Duplicate")
-                                .on_hover_text("Duplicate as a sibling (Ctrl+D)")
-                                .clicked()
-                                && let Some(i) = selected
-                            {
-                                self.duplicate_gate(i);
+                            if !self.lookup_message.is_empty() {
+                                ui.weak(&self.lookup_message);
                             }
-                            if secondary_button(ui, p, "Sync name")
-                                .on_hover_text(
-                                    "Copy this geometry to every same-named gate on the same parameters",
-                                )
-                                .clicked()
-                                && let Some(i) = selected
-                            {
-                                self.sync_named_gates(i);
+
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new("Autorange rules")
+                                    .small()
+                                    .color(p.muted),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Add autorange rule").clicked() {
+                                    self.add_autorange_rule();
+                                }
+                                if ui
+                                    .button("Remove last rule")
+                                    .on_hover_text("Remove the most recently added rule")
+                                    .clicked()
+                                    && !self.autorange_rules.is_empty()
+                                {
+                                    let last = self.autorange_rules.len() - 1;
+                                    self.remove_autorange_rule(last);
+                                }
+                            });
+                            for i in 0..self.autorange_rules.len() {
+                                let summary = format!(
+                                    "{}: {} ({}: {})",
+                                    self.autorange_rules[i].name,
+                                    self.autorange_rules[i].matcher_label(),
+                                    self.autorange_rules[i].limit.label(),
+                                    self.autorange_rules[i].priority
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(&mut self.autorange_rules[i].enabled, "");
+                                    ui.label(egui::RichText::new(summary).small());
+                                });
                             }
                         });
-                        ui.add_space(4.0);
+
+                        ui.add_space(8.0);
                         ui.label(
                             egui::RichText::new(
-                                "Tip: drag on the plot to draw; click places a quadrant/bilinear gate.",
+                                "Draw with the toolbar above the plot. Select a gate to edit it in the Gate editor below.",
                             )
                             .small()
                             .color(p.muted),
-                    );
+                        );
+                    });
                 });
+            });
+
+        // ----- Status bar: one consistent place for feedback -----
+        // Previously status messages were stored but never shown. The bar also
+        // summarises the current population, so users do not have to hunt for
+        // basic context.
+        let p = self.palette();
+        egui::TopBottomPanel::bottom("status_bar")
+            .exact_height(34.0)
+            .frame(panel_frame(p))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let text = if self.status.is_empty() {
+                        "Ready — pick a gate tool above the plot, then drag on the plot to draw."
+                            .to_string()
+                    } else {
+                        self.status.clone()
+                    };
+                    ui.label(egui::RichText::new(text).small().color(p.muted));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.dirty {
+                            ui.label(
+                                egui::RichText::new("● unsaved changes")
+                                    .small()
+                                    .color(p.teal),
+                            );
+                            ui.separator();
+                        }
+                        if let Some(i) = self.selected_gate
+                            && let Some(gate) = self.gates.get(i)
+                        {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Selected: {} · {} events",
+                                    gate.name,
+                                    self.pop_indices.get(i).map(|v| v.len()).unwrap_or(0)
+                                ))
+                                .small()
+                                .color(p.muted),
+                            );
+                        } else if let Some(fcs) = self.current_fcs() {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} · {} events",
+                                    self.samples
+                                        .get(self.current_sample.unwrap_or(0))
+                                        .map(|s| s.id.clone())
+                                        .unwrap_or_default(),
+                                    fcs.event_count
+                                ))
+                                .small()
+                                .color(p.muted),
+                            );
+                        }
+                    });
                 });
             });
 
@@ -9718,382 +10685,434 @@ impl FlowersApp {
         let p = self.palette();
         egui::TopBottomPanel::bottom("gate_editor")
             .resizable(true)
+            // Tall enough for the identity row, geometry, transform buttons
+            // and the short hint on an 800 px-tall window. The card itself is
+            // only ~140 px tall, so anything larger just leaves an empty band
+            // between the editor and the status bar.
             .default_height(200.0)
             // Shared panel frame so the editor card sits the same distance
             // from the window edges as every other card.
             .frame(panel_frame(p))
             .show(ctx, |ui| {
-                // The editor grows when a gate is selected (numeric editors and
-                // transform buttons). Keep that content inside a scroll area
-                // with a fixed panel height; otherwise the bottom panel's
-                // reported content rect can change size from frame to frame
-                // while the central plot shrinks and leaves black bands.
-                egui::ScrollArea::both()
+                // Keep the content inside a fixed-height scroll area: the
+                // editor grows when a gate is selected, and letting the panel
+                // size itself from the content made the central plot shrink
+                // and grow every time a gate was added. `toolbar_group` now
+                // uses a one-row initial height, so the old empty band above
+                // the first row no longer appears.
+                egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let sel = self.selected_gate;
-                        card_frame(p).show(ui, |ui| {
-                            card_head(ui, p, "Gate editor", |_| {});
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("Selected gate:")
-                                .small()
-                                .color(p.muted),
-                        );
-                        if let Some(i) = sel {
-                            ui.text_edit_singleline(&mut self.name_edit);
-                            if secondary_button(ui, p, "Rename").clicked() {
-                                self.gates[i].name = self.name_edit.clone();
-                            }
-                            let mut color = self.gates[i].color;
-                            if ui.color_edit_button_srgba(&mut color).changed() {
-                                self.gates[i].color = color;
-                            }
-                            ui.separator();
-                            // Parent selector: only earlier gates are offered, which
-                            // keeps the hierarchy acyclic and topologically ordered.
-                            let current = self.gates[i].parent;
-                            let current_label = current
-                                .map(|p| self.gates[p].name.clone())
-                                .unwrap_or_else(|| "(root)".to_string());
-                            let options: Vec<(usize, String)> =
-                                (0..i).map(|p| (p, self.gates[p].name.clone())).collect();
-                            let mut new_parent = current;
-                            egui::ComboBox::new("parent_sel", "Parent")
-                                .selected_text(current_label)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut new_parent, None, "(root)");
-                                    for (p, name) in &options {
-                                        ui.selectable_value(&mut new_parent, Some(*p), name.clone());
-                                    }
-                                });
-                            if new_parent != current {
-                                self.gates[i].parent = new_parent;
-                                self.recompute_populations();
-                            }
-                            // Apply-to-all toggle.
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("Apply to all samples:")
-                                        .small()
-                                        .color(p.muted),
-                                );
-                                ui.checkbox(&mut self.gates[i].apply_to_all, "")
-                                    .on_hover_text(
-                                        "Off: this gate applies only to its owner sample. On: it also applies to every other sample that has gating enabled.",
-                                    );
-                                if let Some(owner_idx) = self.gates[i].owner {
+                let sel = self.selected_gate;
+                card_frame(p).show(ui, |ui| {
+                            card_head(ui, p, "Gate editor", |ui| {
+                                if let Some(i) = sel.and_then(|i| {
+                                    (i < self.gates.len()).then_some(i)
+                                }) {
+                                    // Population feedback belongs in the header:
+                                    // it stays visible at any panel height and
+                                    // no longer needs its own row below the
+                                    // transform buttons.
+                                    let count =
+                                        self.pop_indices.get(i).map(|v| v.len()).unwrap_or(0);
+                                    let parent_count = self.gates[i]
+                                        .parent
+                                        .and_then(|p| self.pop_indices.get(p).map(|v| v.len()));
+                                    let total = self
+                                        .current_fcs()
+                                        .map(|f| f.event_count)
+                                        .unwrap_or(0);
                                     ui.label(
-                                        egui::RichText::new(format!(
-                                            "(created on sample {})",
-                                            self.samples[owner_idx].id
+                                        egui::RichText::new(format!("{count} events"))
+                                            .small()
+                                            .strong()
+                                            .color(p.ink),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(gate_percentage_label(
+                                            count,
+                                            parent_count,
+                                            total,
                                         ))
                                         .small()
                                         .color(p.muted),
                                     );
-                                } else {
                                     ui.label(
-                                        egui::RichText::new("(created before any sample loaded)")
+                                        egui::RichText::new(self.gates[i].name.clone())
                                             .small()
                                             .color(p.muted),
                                     );
                                 }
                             });
-                        } else {
-                            ui.label(
-                                egui::RichText::new("none")
-                                    .small()
-                                    .color(p.muted),
-                            );
-                        }
-                    });
 
-                    let Some(i) = self.selected_gate else {
-                        ui.label(
-                            egui::RichText::new("No gate selected.")
-                                .color(p.muted)
-                                .small(),
-                        );
-                        return;
-                    };
-                    if i >= self.gates.len() {
-                        return;
-                    }
-
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-
-                    // Numeric editor for the selected gate.
-                    let mut new_kind = self.gates[i].kind.clone();
-                    let mut changed = false;
-                    match &mut new_kind {
-                        GateKind::Rect {
-                            x_min,
-                            x_max,
-                            y_min,
-                            y_max,
-                            angle,
-                        }
-                        | GateKind::Ellipse {
-                            x_min,
-                            x_max,
-                            y_min,
-                            y_max,
-                            angle,
-                        } => {
-                            ui.horizontal(|ui| {
+                            let Some(i) = sel else {
+                                ui.add_space(2.0);
                                 ui.label(
-                                    egui::RichText::new("X min:").small().color(p.muted),
-                                );
-                                changed |= ui
-                                    .add(egui::DragValue::new(x_min).speed(1.0))
-                                    .changed();
-                                ui.label(
-                                    egui::RichText::new("X max:").small().color(p.muted),
-                                );
-                                changed |= ui
-                                    .add(egui::DragValue::new(x_max).speed(1.0))
-                                    .changed();
-                                ui.label(
-                                    egui::RichText::new("Y min:").small().color(p.muted),
-                                );
-                                changed |= ui
-                                    .add(egui::DragValue::new(y_min).speed(1.0))
-                                    .changed();
-                                ui.label(
-                                    egui::RichText::new("Y max:").small().color(p.muted),
-                                );
-                                changed |= ui
-                                    .add(egui::DragValue::new(y_max).speed(1.0))
-                                    .changed();
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("Rotation (deg):")
-                                        .small()
-                                        .color(p.muted),
-                                );
-                                let mut deg = angle.to_degrees();
-                                if ui
-                                    .add(egui::DragValue::new(&mut deg).speed(1.0))
-                                    .changed()
-                                {
-                                    *angle = deg.to_radians();
-                                    changed = true;
-                                }
-                            });
-                        }
-                        GateKind::Polygon { vertices } => {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} vertices — drag a vertex handle on the plot to reshape.",
-                                    vertices.len()
-                                ))
-                                .small()
-                                .color(p.muted),
-                            );
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "Centroid: ({:.1}, {:.1})",
-                                        centroid(vertices)[0],
-                                        centroid(vertices)[1]
-                                    ))
+                                    egui::RichText::new(
+                                        "No gate selected. Pick a gate tool above the plot and drag to draw, \
+                                         or click a population in the Gates card.",
+                                    )
                                     .small()
                                     .color(p.muted),
                                 );
-                            });
-                            ui.horizontal(|ui| {
-                                if secondary_button(ui, p, "+ Add vertex").clicked() {
-                                    // Insert a new vertex at the midpoint of the longest edge.
-                                    if vertices.len() >= 2 {
-                                        let mut best_edge = 0usize;
-                                        let mut best_len = f64::NEG_INFINITY;
-                                        for j in 0..vertices.len() {
-                                            let a = vertices[j];
-                                            let b = vertices[(j + 1) % vertices.len()];
-                                            let len =
-                                                ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2))
-                                                    .sqrt();
-                                            if len > best_len {
-                                                best_len = len;
-                                                best_edge = j;
+                                return;
+                            };
+                            if i >= self.gates.len() {
+                                return;
+                            }
+
+                            // ---- Row 1: identity, hierarchy and actions ----
+                            // These commands all describe the selected gate, so
+                            // they share one visual group instead of being
+                            // scattered around the editor.
+                            let mut deleted = false;
+                            ui.horizontal_wrapped(|ui| {
+                                toolbar_group(ui, p, "Gate", |ui| {
+                                    let response = ui.add(
+                                        egui::TextEdit::singleline(&mut self.name_edit)
+                                            .id_salt("gate_name_edit")
+                                            .hint_text("Gate name")
+                                            .desired_width(112.0),
+                                    );
+                                    let commit = response.lost_focus()
+                                        || (response.has_focus()
+                                            && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                                    if commit {
+                                        let name = self.name_edit.trim().to_string();
+                                        if !name.is_empty() {
+                                            self.gates[i].name = name;
+                                        }
+                                    }
+                                    let mut color = self.gates[i].color;
+                                    if ui.color_edit_button_srgba(&mut color).changed() {
+                                        self.gates[i].color = color;
+                                    }
+                                    // Parent selector: only earlier gates are
+                                    // offered, which keeps the hierarchy acyclic
+                                    // and topologically ordered.
+                                    let current = self.gates[i].parent;
+                                    let current_label = current
+                                        .map(|p| self.gates[p].name.clone())
+                                        .unwrap_or_else(|| "(root)".to_string());
+                                    let options: Vec<(usize, String)> = (0..i)
+                                        .map(|p| (p, self.gates[p].name.clone()))
+                                        .collect();
+                                    let mut new_parent = current;
+                                    // egui draws a ComboBox's label *after* the
+                                    // box, which read as “(root) ▾ Parent”. Put
+                                    // the caption before the dropdown instead.
+                                    ui.label(
+                                        egui::RichText::new("Parent").small().color(p.muted),
+                                    );
+                                    egui::ComboBox::new("parent_sel", "")
+                                        .selected_text(current_label)
+                                        .width(100.0)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut new_parent, None, "(root)");
+                                            for (p, name) in &options {
+                                                ui.selectable_value(
+                                                    &mut new_parent,
+                                                    Some(*p),
+                                                    name.clone(),
+                                                );
+                                            }
+                                        });
+                                    if new_parent != current {
+                                        self.gates[i].parent = new_parent;
+                                        self.recompute_populations();
+                                    }
+                                    let owner_hint = self.gates[i]
+                                        .owner
+                                        .and_then(|idx| self.samples.get(idx))
+                                        .map(|s| format!("Created on sample {}", s.id))
+                                        .unwrap_or_else(|| {
+                                            "Created before any sample was loaded".to_string()
+                                        });
+                                    let all_changed = ui
+                                        .checkbox(&mut self.gates[i].apply_to_all, "All samples")
+                                        .on_hover_text(format!(
+                                            "{owner_hint}. Off: this gate applies only to its owner sample."
+                                        ))
+                                        .changed();
+                                    if all_changed {
+                                        self.recompute_populations();
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                toolbar_group(ui, p, "Actions", |ui| {
+                                    if primary_button(ui, p, "Open detached").clicked() {
+                                        self.open_popout(i);
+                                    }
+                                    ui.menu_button("More", |ui| {
+                                        if ui.button("Copy gate").clicked() {
+                                            ui.close_menu();
+                                            if let Some(json) = self.copy_gate(i) {
+                                                ui.ctx().copy_text(json);
+                                                self.set_status(
+                                                    "Gate copied. Paste it as a sibling when ready.",
+                                                );
                                             }
                                         }
-                                        let a = vertices[best_edge];
-                                        let b = vertices[(best_edge + 1) % vertices.len()];
-                                        let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
-                                        vertices.insert(best_edge + 1, mid);
-                                        changed = true;
-                                    }
+                                        if ui.button("Paste as sibling").clicked() {
+                                            ui.close_menu();
+                                            self.paste_gate();
+                                        }
+                                        if ui.button("Duplicate as sibling").clicked() {
+                                            ui.close_menu();
+                                            self.duplicate_gate(i);
+                                        }
+                                        if ui.button("Sync same-named gates").clicked() {
+                                            ui.close_menu();
+                                            self.sync_named_gates(i);
+                                        }
+                                        ui.separator();
+                                        for target in [
+                                            crate::gating::GateShape::Rectangle,
+                                            crate::gating::GateShape::Ellipse,
+                                            crate::gating::GateShape::Polygon,
+                                        ] {
+                                            if ui
+                                                .button(format!("Convert to {}", target.label()))
+                                                .clicked()
+                                            {
+                                                ui.close_menu();
+                                                self.convert_gate(i, target);
+                                            }
+                                        }
+                                        ui.separator();
+                                        if ui
+                                            .button(
+                                                egui::RichText::new("Delete gate")
+                                                    .color(egui::Color32::from_rgb(220, 80, 80)),
+                                            )
+                                            .clicked()
+                                        {
+                                            ui.close_menu();
+                                            deleted = true;
+                                        }
+                                    });
+                                });
+                            });
+                            if deleted {
+                                self.remove_gate(i);
+                                return;
+                            }
+                            if i >= self.gates.len() {
+                                return;
+                            }
+
+                            ui.add_space(4.0);
+
+                            // ---- Row 2: geometry and transforms ----
+                            // Numeric geometry is one bordered group; the
+                            // transform commands form a second group with
+                            // explicit Move / Rotate / Scale captions.
+                            let mut new_kind = self.gates[i].kind.clone();
+                            let mut changed = false;
+                            // Same grouped-container helper as the rest of the
+                            // app: the raw Frame version reported a shorter rect
+                            // than its wrapped row and the row above overlapped
+                            // the geometry controls.
+                            toolbar_group(ui, p, "Geometry", |ui| {
+                                        match &mut new_kind {
+                                            GateKind::Rect {
+                                                x_min,
+                                                x_max,
+                                                y_min,
+                                                y_max,
+                                                angle,
+                                            }
+                                            | GateKind::Ellipse {
+                                                x_min,
+                                                x_max,
+                                                y_min,
+                                                y_max,
+                                                angle,
+                                            } => {
+                                                changed |= labelled_drag(ui, "X min", x_min, 1.0);
+                                                changed |= labelled_drag(ui, "X max", x_max, 1.0);
+                                                changed |= labelled_drag(ui, "Y min", y_min, 1.0);
+                                                changed |= labelled_drag(ui, "Y max", y_max, 1.0);
+                                                let mut deg = angle.to_degrees();
+                                                if labelled_drag(ui, "Rotation °", &mut deg, 1.0) {
+                                                    *angle = deg.to_radians();
+                                                    changed = true;
+                                                }
+                                            }
+                                            GateKind::Polygon { vertices } => {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{} vertices",
+                                                        vertices.len()
+                                                    ))
+                                                    .small(),
+                                                );
+                                                if secondary_button(ui, p, "+ Vertex").clicked() {
+                                                    // Insert at the midpoint of the longest edge.
+                                                    if vertices.len() >= 2 {
+                                                        let mut best_edge = 0usize;
+                                                        let mut best_len = f64::NEG_INFINITY;
+                                                        for j in 0..vertices.len() {
+                                                            let a = vertices[j];
+                                                            let b = vertices
+                                                                [(j + 1) % vertices.len()];
+                                                            let len = ((b[0] - a[0]).powi(2)
+                                                                + (b[1] - a[1]).powi(2))
+                                                            .sqrt();
+                                                            if len > best_len {
+                                                                best_len = len;
+                                                                best_edge = j;
+                                                            }
+                                                        }
+                                                        let a = vertices[best_edge];
+                                                        let b = vertices
+                                                            [(best_edge + 1) % vertices.len()];
+                                                        let mid = [
+                                                            (a[0] + b[0]) / 2.0,
+                                                            (a[1] + b[1]) / 2.0,
+                                                        ];
+                                                        vertices.insert(best_edge + 1, mid);
+                                                        changed = true;
+                                                    }
+                                                }
+                                                if secondary_button(ui, p, "− Vertex").clicked()
+                                                    && vertices.len() > 3
+                                                {
+                                                    vertices.pop();
+                                                    changed = true;
+                                                }
+                                                let [cx, cy] = centroid(vertices);
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "centre ({cx:.0}, {cy:.0})"
+                                                    ))
+                                                    .small()
+                                                    .color(p.muted),
+                                                );
+                                            }
+                                            GateKind::Quadrant { x, y, .. } => {
+                                                changed |= labelled_drag(ui, "Split X", x, 1.0);
+                                                changed |= labelled_drag(ui, "Split Y", y, 1.0);
+                                                ui.label(
+                                                    egui::RichText::new(
+                                                        "The four wedges share this split point.",
+                                                    )
+                                                    .small()
+                                                    .color(p.muted),
+                                                );
+                                            }
+                                            GateKind::Bilinear {
+                                                x1,
+                                                y1,
+                                                x2,
+                                                y2,
+                                                below,
+                                            } => {
+                                                changed |=
+                                                    labelled_drag(ui, "Start X", x1, 1.0);
+                                                changed |=
+                                                    labelled_drag(ui, "Start Y", y1, 1.0);
+                                                changed |= labelled_drag(ui, "End X", x2, 1.0);
+                                                changed |= labelled_drag(ui, "End Y", y2, 1.0);
+                                                changed |= ui
+                                                    .checkbox(below, "Below line")
+                                                    .on_hover_text(
+                                                        "Checked: select events below the line. \
+                                                         Unchecked: select the region above it.",
+                                                    )
+                                                    .changed();
+                                            }
+                                            GateKind::Mask { .. } => {
+                                                ui.label(
+                                                    egui::RichText::new(
+                                                        "Imported mask gate (event list).",
+                                                    )
+                                                    .small()
+                                                    .color(p.muted),
+                                                );
+                                            }
+                                        }
+                            });
+                            if changed {
+                                let old_kind = self.gates[i].kind.clone();
+                                self.gates[i].kind = new_kind;
+                                let new_kind_value = self.gates[i].kind.clone();
+                                self.commit_gate_edit(i, &old_kind, &new_kind_value);
+                                self.recompute_populations();
+                            }
+
+                            ui.add_space(4.0);
+                            toolbar_group(ui, p, "Transform", |ui| {
+                                let step =
+                                    (self.x_range.1 - self.x_range.0).abs().max(1.0) * 0.02;
+                                ui.label(egui::RichText::new("Move").small().color(p.muted));
+                                let mut t = false;
+                                if tool_button(ui, p, "Left", false)
+                                    .on_hover_text("Move left")
+                                    .clicked()
+                                {
+                                    self.nudge_gate(i, -step, 0.0);
+                                    t = true;
                                 }
-                                if secondary_button(ui, p, "− Remove vertex").clicked()
-                                    && vertices.len() > 3 {
-                                        vertices.pop();
-                                        changed = true;
-                                    }
-                                ui.label(
-                                    egui::RichText::new("Minimum 3 vertices.")
-                                        .small()
-                                        .color(p.muted),
-                                );
+                                if tool_button(ui, p, "Right", false)
+                                    .on_hover_text("Move right")
+                                    .clicked()
+                                {
+                                    self.nudge_gate(i, step, 0.0);
+                                    t = true;
+                                }
+                                if tool_button(ui, p, "Up", false)
+                                    .on_hover_text("Move up")
+                                    .clicked()
+                                {
+                                    self.nudge_gate(i, 0.0, step);
+                                    t = true;
+                                }
+                                if tool_button(ui, p, "Down", false)
+                                    .on_hover_text("Move down")
+                                    .clicked()
+                                {
+                                    self.nudge_gate(i, 0.0, -step);
+                                    t = true;
+                                }
+                                ui.separator();
+                                ui.label(egui::RichText::new("Rotate").small().color(p.muted));
+                                if tool_button(ui, p, "−5°", false).clicked() {
+                                    let c = self.gates[i].kind.center();
+                                    self.rotate_gate(i, c, (-5.0f64).to_radians());
+                                    t = true;
+                                }
+                                if tool_button(ui, p, "+5°", false).clicked() {
+                                    let c = self.gates[i].kind.center();
+                                    self.rotate_gate(i, c, (5.0f64).to_radians());
+                                    t = true;
+                                }
+                                ui.separator();
+                                ui.label(egui::RichText::new("Scale").small().color(p.muted));
+                                if tool_button(ui, p, "Shrink", false).clicked() {
+                                    let c = self.gates[i].kind.center();
+                                    self.scale_gate(i, c, 0.9);
+                                    t = true;
+                                }
+                                if tool_button(ui, p, "Enlarge", false).clicked() {
+                                    let c = self.gates[i].kind.center();
+                                    self.scale_gate(i, c, 1.1);
+                                    t = true;
+                                }
+                                if t {
+                                    self.recompute_populations();
+                                }
                             });
-                        }
-                        GateKind::Quadrant { x, y, .. } => {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("Split X:").small().color(p.muted),
-                                );
-                                changed |= ui.add(egui::DragValue::new(x).speed(1.0)).changed();
-                                ui.label(
-                                    egui::RichText::new("Split Y:").small().color(p.muted),
-                                );
-                                changed |= ui.add(egui::DragValue::new(y).speed(1.0)).changed();
-                            });
+
+                            ui.add_space(2.0);
                             ui.label(
                                 egui::RichText::new(
-                                    "Tip: all four quadrant gates share the same split point when drawn together.",
+                                    "Drag the gate or its handles on the plot to adjust it.",
                                 )
                                 .small()
                                 .color(p.muted),
                             );
-                        }
-                        GateKind::Bilinear {
-                            x1,
-                            y1,
-                            x2,
-                            y2,
-                            below,
-                        } => {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("Start X:").small().color(p.muted),
-                                );
-                                changed |= ui.add(egui::DragValue::new(x1).speed(1.0)).changed();
-                                ui.label(
-                                    egui::RichText::new("Start Y:").small().color(p.muted),
-                                );
-                                changed |= ui.add(egui::DragValue::new(y1).speed(1.0)).changed();
-                                ui.label(
-                                    egui::RichText::new("End X:").small().color(p.muted),
-                                );
-                                changed |= ui.add(egui::DragValue::new(x2).speed(1.0)).changed();
-                                ui.label(
-                                    egui::RichText::new("End Y:").small().color(p.muted),
-                                );
-                                changed |= ui.add(egui::DragValue::new(y2).speed(1.0)).changed();
-                            });
-                            ui.horizontal(|ui| {
-                                changed |= ui
-                                    .checkbox(below, "Select points below the line")
-                                    .changed();
-                                ui.label(
-                                    egui::RichText::new("(uncheck to select the region above)")
-                                        .small()
-                                        .color(p.muted),
-                                );
-                            });
-                        }
-                        GateKind::Mask { .. } => {}
-                    }
-                    if changed {
-                        let old_kind = self.gates[i].kind.clone();
-                        self.gates[i].kind = new_kind;
-                        let new_kind_value = self.gates[i].kind.clone();
-                        self.commit_gate_edit(i, &old_kind, &new_kind_value);
-                        self.recompute_populations();
-                    }
-
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-
-                    // Non-interactive transform buttons.
-                    let step = (self.x_range.1 - self.x_range.0).abs().max(1.0) * 0.02;
-                    ui.label(
-                        egui::RichText::new("Transform:").small().color(p.muted),
-                    );
-                    ui.horizontal(|ui| {
-                        let mut t = false;
-                        if secondary_button(ui, p, "⬅").on_hover_text("Move left").clicked() {
-                            self.nudge_gate(i, -step, 0.0);
-                            t = true;
-                        }
-                        if secondary_button(ui, p, "➡").on_hover_text("Move right").clicked() {
-                            self.nudge_gate(i, step, 0.0);
-                            t = true;
-                        }
-                        if secondary_button(ui, p, "⬆").on_hover_text("Move up").clicked() {
-                            self.nudge_gate(i, 0.0, step);
-                            t = true;
-                        }
-                        if secondary_button(ui, p, "⬇").on_hover_text("Move down").clicked() {
-                            self.nudge_gate(i, 0.0, -step);
-                            t = true;
-                        }
-                        if secondary_button_hover(ui, p, "⟲", "Rotate -5°").clicked() {
-                            let c = self.gates[i].kind.center();
-                            self.rotate_gate(i, c, (-5.0f64).to_radians());
-                            t = true;
-                        }
-                        if secondary_button_hover(ui, p, "⟳", "Rotate +5°").clicked() {
-                            let c = self.gates[i].kind.center();
-                            self.rotate_gate(i, c, (5.0f64).to_radians());
-                            t = true;
-                        }
-                        if secondary_button_hover(ui, p, "➕", "Enlarge").clicked() {
-                            let c = self.gates[i].kind.center();
-                            self.scale_gate(i, c, 1.1);
-                            t = true;
-                        }
-                        if secondary_button_hover(ui, p, "➖", "Shrink").clicked() {
-                            let c = self.gates[i].kind.center();
-                            self.scale_gate(i, c, 0.9);
-                            t = true;
-                        }
-                        if t {
-                            self.recompute_populations();
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("Convert to:").small().color(p.muted),
-                        );
-                        for target in [
-                            crate::gating::GateShape::Rectangle,
-                            crate::gating::GateShape::Ellipse,
-                            crate::gating::GateShape::Polygon,
-                        ] {
-                            if secondary_button(ui, p, target.label()).clicked() {
-                                self.convert_gate(i, target);
-                            }
-                        }
-                    });
-
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    let count = self.pop_indices.get(i).map(|v| v.len()).unwrap_or(0);
-                    let parent_count = self.gates[i]
-                        .parent
-                        .and_then(|p| self.pop_indices.get(p).map(|v| v.len()));
-                    let total = self.current_fcs().map(|f| f.event_count).unwrap_or(0);
-                    let pct_text = gate_percentage_label(count, parent_count, total);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Events in gate: {count} ({pct_text})"
-                            ))
-                            .small()
-                            .color(p.muted),
-                        );
-                        if primary_button(ui, p, "Open detached window").clicked() {
-                            self.open_popout(i);
-                        }
-                    });
-                });
+                        });
                     });
             });
 
@@ -10110,8 +11129,9 @@ impl FlowersApp {
                 // Keep the cross-sample table inside the pinned-width panel.
                 // Without a scroll area a long sample/gate list silently
                 // stretches the panel content and competes with the plot for
-                // space.
-                egui::ScrollArea::both()
+                // space. Vertical-only so the card copy wraps; the wide grid
+                // below gets its own horizontal scroll area.
+                egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         // --- Population card ---
@@ -10179,37 +11199,46 @@ impl FlowersApp {
                             });
                             ui.add_space(8.0);
 
-                            // Gate settings.
+                            // The Population card is a read-only summary. Gate
+                            // name, colour, hierarchy and geometry are edited in
+                            // the single Gate editor below the plot, so the same
+                            // controls are not duplicated here.
                             if let Some(i) = sel {
                                 if i < self.gates.len() {
+                                    ui.horizontal_wrapped(|ui| {
+                                        toolbar_group(ui, p, "Open", |ui| {
+                                            if primary_button(ui, p, "Detached")
+                                                .on_hover_text(
+                                                    "Open this population in its own graph window",
+                                                )
+                                                .clicked()
+                                            {
+                                                self.open_popout(i);
+                                            }
+                                            if ui
+                                                .small_button("Stats")
+                                                .on_hover_text(
+                                                    "Open the statistics panel for this population",
+                                                )
+                                                .clicked()
+                                            {
+                                                self.open_stats_panel();
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(4.0);
                                     ui.label(
-                                        egui::RichText::new("Gate settings").small().color(p.muted),
+                                        egui::RichText::new(
+                                            "Rename, recolour or reshape this gate in the Gate editor below.",
+                                        )
+                                        .small()
+                                        .color(p.muted),
                                     );
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label("Name:");
-                                        ui.text_edit_singleline(&mut self.name_edit);
-                                        if ui.button("Rename").clicked() {
-                                            self.gates[i].name = self.name_edit.clone();
-                                        }
-                                    });
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        // visibility isn't stored per-gate in flowers.
-                                        let _gate = &self.gates[i];
-                                        let _visible = true;
-                                        if ui.button("Open detached window").clicked() {
-                                            self.open_popout(i);
-                                        }
-                                        if ui.button("Delete").clicked() {
-                                            self.remove_gate(i);
-                                        }
-                                    });
                                 }
                             } else {
                                 ui.label(
                                     egui::RichText::new(
-                                        "Select a population to view its settings.",
+                                        "Select a population in the Gates card to see its summary.",
                                     )
                                     .color(p.muted)
                                     .small(),
@@ -10232,6 +11261,13 @@ impl FlowersApp {
                                         .small(),
                                 );
                             } else {
+                                // The five-column grid can outgrow the pinned
+                                // 300 px panel when sample/gate names are long;
+                                // scroll it on its own so the rest of the card
+                                // still wraps normally.
+                                egui::ScrollArea::horizontal()
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
                                 egui::Grid::new("cross_sample")
                                     .num_columns(5)
                                     .spacing([8.0, 4.0])
@@ -10286,6 +11322,7 @@ impl FlowersApp {
                                                 ui.end_row();
                                             }
                                         }
+                                    });
                                     });
                             }
                             ui.add_space(6.0);
@@ -10416,66 +11453,72 @@ impl FlowersApp {
                         status.push_str(&self.compensation_node_status());
                         status
                     };
-                    ui.horizontal(|ui| {
+                    // Lay the header out left-to-right, wrapping when the
+                    // window is narrow. A right-to-left toolbar used to squeeze
+                    // the "Draw gate" caption into a one-character-wide column.
+                    ui.horizontal_wrapped(|ui| {
                         ui.vertical(|ui| {
                             ui.label(egui::RichText::new(&sample_name).strong().color(p.ink));
                             ui.label(egui::RichText::new(comp_status).small().color(p.muted));
                         });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            // Save plot (rightmost).
-                            if secondary_button(ui, p, "Save PNG").clicked() {
-                                let mut dlg = rfd::FileDialog::new().set_file_name("plot.png");
-                                for &(name, exts) in ImageFormat::dialog_filters() {
-                                    dlg = dlg.add_filter(name, exts);
-                                }
-                                if let Some(path) = dlg.save_file() {
-                                    self.export_image(&path);
-                                }
-                            }
-                            ui.add_space(6.0);
-                            // Clear / finish.
-                            if secondary_button(ui, p, "Clear").clicked() {
-                                // Cancel any in-progress draw.
-                                self.interact.drag_start = None;
-                                self.interact.drag_current = None;
-                            }
-                            ui.add_space(6.0);
-                            // Tool toggle group: select / rectangle / polygon.
-                            egui::Frame::none()
-                                .fill(p.soft)
-                                .stroke(egui::Stroke::new(1.0_f32, p.border))
-                                .rounding(6.0)
-                                .inner_margin(egui::Margin::same(2.0))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        let rect_active =
-                                            matches!(self.new_gate_type, NewGateType::Rect);
-                                        let ellipse_active =
-                                            matches!(self.new_gate_type, NewGateType::Ellipse);
-                                        let poly_active =
-                                            matches!(self.new_gate_type, NewGateType::Polygon);
-                                        let quad_active =
-                                            matches!(self.new_gate_type, NewGateType::Quadrant);
-                                        let line_active =
-                                            matches!(self.new_gate_type, NewGateType::Bilinear);
-                                        if tool_button(ui, p, "Rectangle", rect_active).clicked() {
-                                            self.new_gate_type = NewGateType::Rect;
+                        ui.add_space(10.0);
+                        {
+                            // Secondary commands are collapsed into one Export
+                            // menu so the header stays focused on gating.
+                            toolbar_group(ui, p, "", |ui| {
+                                ui.menu_button("Export", |ui| {
+                                    if ui.button("Save plot image…").clicked() {
+                                        ui.close_menu();
+                                        let mut dlg =
+                                            rfd::FileDialog::new().set_file_name("plot.png");
+                                        for &(name, exts) in ImageFormat::dialog_filters() {
+                                            dlg = dlg.add_filter(name, exts);
                                         }
-                                        if tool_button(ui, p, "Ellipse", ellipse_active).clicked() {
-                                            self.new_gate_type = NewGateType::Ellipse;
+                                        if let Some(path) = dlg.save_file() {
+                                            self.export_image(&path);
                                         }
-                                        if tool_button(ui, p, "Polygon", poly_active).clicked() {
-                                            self.new_gate_type = NewGateType::Polygon;
+                                    }
+                                    if ui.button("Save plot SVG…").clicked() {
+                                        ui.close_menu();
+                                        if let Some(path) = rfd::FileDialog::new()
+                                            .add_filter("SVG", &["svg"])
+                                            .set_file_name("plot.svg")
+                                            .save_file()
+                                        {
+                                            self.export_svg(&path);
                                         }
-                                        if tool_button(ui, p, "Quadrant", quad_active).clicked() {
-                                            self.new_gate_type = NewGateType::Quadrant;
-                                        }
-                                        if tool_button(ui, p, "Bilinear", line_active).clicked() {
-                                            self.new_gate_type = NewGateType::Bilinear;
-                                        }
-                                    });
+                                    }
+                                    ui.separator();
+                                    if ui.button("Add current plot to layout").clicked() {
+                                        ui.close_menu();
+                                        self.add_layout_current();
+                                    }
                                 });
-                        });
+                            });
+                            ui.add_space(6.0);
+                            // Everything that draws a gate lives in one group:
+                            // pick the tool and add one at the view centre.
+                            // “Cancel” only appears while a drag is in progress,
+                            // so the row stays quiet during normal use.
+                            toolbar_group(ui, p, "Draw gate", |ui| {
+                                gate_tool_combo(ui, "main_gate_tool", &mut self.new_gate_type);
+                                if primary_button(ui, p, "+ Add")
+                                    .on_hover_text("Add a gate at the centre of the view")
+                                    .clicked()
+                                {
+                                    self.add_default_gate();
+                                }
+                                if self.interact.drag_start.is_some()
+                                    && ui
+                                        .small_button("Cancel")
+                                        .on_hover_text("Cancel the current drawing gesture")
+                                        .clicked()
+                                {
+                                    self.interact.drag_start = None;
+                                    self.interact.drag_current = None;
+                                }
+                            });
+                        }
                     });
                     ui.add_space(8.0);
 
@@ -10583,22 +11626,24 @@ impl FlowersApp {
                         }
                     });
                     ui.add_space(2.0);
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("X").small().strong().color(p.muted));
-                        if ui.small_button("−").on_hover_text("Zoom X out").clicked() {
-                            zoom_axis_range(&mut self.x_range, &self.x_scale, 1.25);
-                        }
-                        if ui.small_button("+").on_hover_text("Zoom X in").clicked() {
-                            zoom_axis_range(&mut self.x_range, &self.x_scale, 0.8);
-                        }
-                        ui.add_space(6.0);
-                        ui.label(egui::RichText::new("Y").small().strong().color(p.muted));
-                        if ui.small_button("−").on_hover_text("Zoom Y out").clicked() {
-                            zoom_axis_range(&mut self.y_range, &self.y_scale, 1.25);
-                        }
-                        if ui.small_button("+").on_hover_text("Zoom Y in").clicked() {
-                            zoom_axis_range(&mut self.y_range, &self.y_scale, 0.8);
-                        }
+                    ui.horizontal_wrapped(|ui| {
+                        toolbar_group(ui, p, "Zoom X", |ui| {
+                            if ui.small_button("−").on_hover_text("Zoom X out").clicked() {
+                                zoom_axis_range(&mut self.x_range, &self.x_scale, 1.25);
+                            }
+                            if ui.small_button("+").on_hover_text("Zoom X in").clicked() {
+                                zoom_axis_range(&mut self.x_range, &self.x_scale, 0.8);
+                            }
+                        });
+                        ui.add_space(4.0);
+                        toolbar_group(ui, p, "Zoom Y", |ui| {
+                            if ui.small_button("−").on_hover_text("Zoom Y out").clicked() {
+                                zoom_axis_range(&mut self.y_range, &self.y_scale, 1.25);
+                            }
+                            if ui.small_button("+").on_hover_text("Zoom Y in").clicked() {
+                                zoom_axis_range(&mut self.y_range, &self.y_scale, 0.8);
+                            }
+                        });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.checkbox(
                                 &mut self.gradient,
@@ -10608,15 +11653,9 @@ impl FlowersApp {
                             );
                             ui.add_space(8.0);
                             ui.label(
-                                egui::RichText::new(
-                                    self.pop_indices
-                                        .iter()
-                                        .map(|v| v.len())
-                                        .sum::<usize>()
-                                        .to_string(),
-                                )
-                                .small()
-                                .color(p.muted),
+                                egui::RichText::new(cfg.points.len().to_string())
+                                    .small()
+                                    .color(p.muted),
                             );
                             ui.label(" events drawn");
                         });
@@ -12952,3 +13991,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "gui/gui_snapshots.rs"]
+mod gui_snapshots;
