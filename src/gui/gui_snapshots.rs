@@ -278,6 +278,63 @@ fn gui_snapshot_detached_axes() {
 
 #[test]
 #[ignore = "needs a GPU adapter; run explicitly to produce GUI screenshots"]
+fn gui_snapshot_detached_histogram_log_x() {
+    let mut renderer = SnapshotRenderer::new();
+    let mut app = demo_app();
+    app.open_popout(0);
+    if let Some(st) = app.popouts.first_mut() {
+        st.tab = PopoutTab::Style;
+        st.view = ViewMode::Histogram;
+        st.x_scale = AxisScale::Log;
+        st.y_scale = AxisScale::Log;
+        st.x_range = (1.0e4, 1.0e7);
+        st.selected_gate = None;
+    }
+    let (_, image) = run_frames(&mut app, &mut renderer, 3);
+    save("detached-histogram-log-x", &image);
+}
+
+#[test]
+#[ignore = "needs a GPU adapter; run explicitly to produce GUI screenshots"]
+fn gui_snapshot_detached_histogram_log_y() {
+    let mut renderer = SnapshotRenderer::new();
+    let mut app = demo_app();
+    app.open_popout(0);
+    if let Some(st) = app.popouts.first_mut() {
+        st.tab = PopoutTab::Style;
+        st.view = ViewMode::Histogram;
+        st.y_scale = AxisScale::Log;
+    }
+    let (_, image) = run_frames(&mut app, &mut renderer, 3);
+    save("detached-histogram-log-y", &image);
+}
+
+#[test]
+#[ignore = "needs a GPU adapter; run explicitly to produce GUI screenshots"]
+fn gui_snapshot_main_histogram() {
+    let mut renderer = SnapshotRenderer::new();
+    let mut app = demo_app();
+    app.view_mode = ViewMode::Histogram;
+    let (_, image) = run_frames(&mut app, &mut renderer, 3);
+    save("main-histogram", &image);
+}
+
+#[test]
+#[ignore = "needs a GPU adapter; run explicitly to produce GUI screenshots"]
+fn gui_snapshot_detached_histogram() {
+    let mut renderer = SnapshotRenderer::new();
+    let mut app = demo_app();
+    app.open_popout(0);
+    if let Some(st) = app.popouts.first_mut() {
+        st.tab = PopoutTab::Style;
+        st.view = ViewMode::Histogram;
+    }
+    let (_, image) = run_frames(&mut app, &mut renderer, 3);
+    save("detached-histogram", &image);
+}
+
+#[test]
+#[ignore = "needs a GPU adapter; run explicitly to produce GUI screenshots"]
 fn gui_snapshot_detached_style() {
     let mut renderer = SnapshotRenderer::new();
     let mut app = demo_app();

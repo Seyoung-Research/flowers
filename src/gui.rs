@@ -191,7 +191,7 @@ fn toolbar_group<R>(
                 egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
                 |ui| {
                     if !label.is_empty() {
-                        ui.label(egui::RichText::new(label).small().color(p.muted));
+                        ui.label(egui::RichText::new(label).small().strong().color(p.muted));
                     }
                     add(ui)
                 },
@@ -318,37 +318,43 @@ fn axis_range_row(
         if range.0 > range.1 {
             std::mem::swap(&mut range.0, &mut range.1);
         }
-        ui.menu_button(format!("Adjust##{axis}_range"), |ui| {
-            ui.label(
-                egui::RichText::new("Move each bound")
-                    .small()
-                    .color(p.muted),
-            );
-            ui.horizontal(|ui| {
-                ui.label("min");
-                if ui.small_button("−").clicked() {
-                    adjust_axis_bound(range, scale, true, -0.05);
-                }
-                if ui.small_button("+").clicked() {
-                    adjust_axis_bound(range, scale, true, 0.05);
-                }
-                ui.add_space(8.0);
-                ui.label("max");
-                if ui.small_button("−").clicked() {
-                    adjust_axis_bound(range, scale, false, -0.05);
-                }
-                if ui.small_button("+").clicked() {
-                    adjust_axis_bound(range, scale, false, 0.05);
-                }
-            });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.small_button("Zoom out").clicked() {
-                    zoom_axis_range(range, scale, 1.25);
-                }
-                if ui.small_button("Zoom in").clicked() {
-                    zoom_axis_range(range, scale, 0.8);
-                }
+        // egui has no `##`/`###` label syntax (that is an ImGui convention),
+        // so `format!("Adjust##{axis}_range")` used to render the hashes and
+        // the internal id literally. Keep the visible label plain and make
+        // the menu id unique with a scoped id instead.
+        ui.push_id(("axis_range_adjust", axis), |ui| {
+            ui.menu_button("Adjust", |ui| {
+                ui.label(
+                    egui::RichText::new("Move each bound")
+                        .small()
+                        .color(p.muted),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("min");
+                    if ui.small_button("−").clicked() {
+                        adjust_axis_bound(range, scale, true, -0.05);
+                    }
+                    if ui.small_button("+").clicked() {
+                        adjust_axis_bound(range, scale, true, 0.05);
+                    }
+                    ui.add_space(8.0);
+                    ui.label("max");
+                    if ui.small_button("−").clicked() {
+                        adjust_axis_bound(range, scale, false, -0.05);
+                    }
+                    if ui.small_button("+").clicked() {
+                        adjust_axis_bound(range, scale, false, 0.05);
+                    }
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.small_button("Zoom out").clicked() {
+                        zoom_axis_range(range, scale, 1.25);
+                    }
+                    if ui.small_button("Zoom in").clicked() {
+                        zoom_axis_range(range, scale, 0.8);
+                    }
+                });
             });
         });
         if ui
@@ -446,19 +452,19 @@ fn labelled_drag(ui: &mut egui::Ui, label: &str, value: &mut f64, speed: f64) ->
     ui.add(egui::DragValue::new(value).speed(speed)).changed()
 }
 
-/// A toggle-style plot tool button.
+/// A toggle-style tool button.
+///
+/// Active buttons stay enabled: they show the teal "selected" fill but can
+/// still be clicked, which lets the Tools group behave like tabs (click the
+/// active window again to close it) instead of looking greyed out and dead.
 fn tool_button(ui: &mut egui::Ui, p: Palette, label: &str, active: bool) -> egui::Response {
     let text = egui::RichText::new(label)
         .small()
         .strong()
-        .color(if active { p.teal } else { p.muted });
+        .color(if active { p.surface } else { p.ink });
     let btn = egui::Button::new(text).rounding(6.0);
     if active {
-        ui.add_enabled(
-            false,
-            btn.fill(p.teal_light)
-                .stroke(egui::Stroke::new(1.0_f32, p.teal)),
-        )
+        ui.add(btn.fill(p.teal).stroke(egui::Stroke::new(1.0_f32, p.teal)))
     } else {
         ui.add(
             btn.fill(p.soft)
@@ -2289,6 +2295,43 @@ fn normalize_span(a: f64, b: f64) -> (f64, f64) {
     }
 }
 
+/// Pick a readable number of histogram bins.
+///
+/// The square-root rule ties the bin count to the number of events rather
+/// than to the pixel width. A detached window frequently shows a gate with
+/// only a few dozen or hundred events; one bin per pixel gave nearly every
+/// bin a count of 0 or 1, so the plot looked like a handful of hairlines
+/// instead of a distribution. Bars are also kept at least ~2 px wide.
+fn histogram_bin_count(points: usize, plot_width: f32) -> usize {
+    let by_events = ((points.max(1) as f64).sqrt() * 2.0).round() as usize;
+    let max_visible = ((plot_width.max(80.0) / 2.0).floor() as usize).max(16);
+    by_events.clamp(16, 256).min(max_visible).max(8)
+}
+
+/// Count transformed X values per histogram bin.
+///
+/// `xs` must already be in plot space (the caller transforms the data with the
+/// X axis scale), so log/arcsinh axes get evenly spaced bins in the space the
+/// user actually sees. Values outside `range` are ignored.
+fn histogram_counts(xs: &[f64], range: (f64, f64), bin_count: usize) -> Vec<usize> {
+    let bin_count = bin_count.max(1);
+    let mut counts = vec![0usize; bin_count];
+    let (lo, hi) = range;
+    let span = hi - lo;
+    if !span.is_finite() || span.abs() <= f64::EPSILON {
+        return counts;
+    }
+    let bin_w = span / bin_count as f64;
+    for &x in xs {
+        if !x.is_finite() || x < lo || x > hi {
+            continue;
+        }
+        let bi = (((x - lo) / bin_w).floor() as isize).clamp(0, bin_count as isize - 1) as usize;
+        counts[bi] += 1;
+    }
+    counts
+}
+
 /// Draws a small horizontal gradient bar for a density colour map (V1).
 fn density_legend_ui(ui: &mut egui::Ui, map: &crate::plot::DensityMap) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(110.0, 10.0), egui::Sense::hover());
@@ -2432,29 +2475,30 @@ fn show_plot(ui: &mut egui::Ui, id: &str, cfg: &PlotCfg, inter: &mut PlotInterac
     let contour_color = egui::Color32::from_rgb(30, 110, 130);
 
     // Histogram bars (for Histogram view mode).
+    //
+    // A histogram plots the X channel only, so its bars live in transformed
+    // X space. The old code placed every bar in raw data units and made one
+    // bin per screen pixel: on a log/arcsinh X axis the bars no longer lined
+    // up with the axis, and on a small population (a detached window often
+    // holds only a few hundred events) nearly every bin held 0 or 1 event,
+    // producing a comb of hairlines instead of a histogram. Use a bin count
+    // based on the event count and draw fully contiguous, transformed bars.
     let (hist_bars, hist_max_count, hist_bin_w) = if matches!(cfg.view, ViewMode::Histogram) {
-        let xs: Vec<f64> = cfg.points.iter().map(|p| p[0]).collect();
-        let (x0, x1) = cfg.x_range;
-        // One bin per horizontal pixel makes the histogram read as a
-        // smooth curve rather than a handful of blocky bars.
-        let plot_px = avail.width().min(avail.height()).max(80.0);
-        let bin_count = ((plot_px - 60.0).max(50.0) as usize).clamp(50, 2000);
-        let bin_w = (x1 - x0) / bin_count as f64;
-        let mut counts = vec![0usize; bin_count];
-        for &x in &xs {
-            if !x.is_finite() || x < x0 || x > x1 {
-                continue;
-            }
-            let bi = ((x - x0) / bin_w) as usize;
-            let bi = bi.min(bin_count - 1);
-            counts[bi] += 1;
-        }
+        let xs: Vec<f64> = cfg
+            .points
+            .iter()
+            .filter_map(|p| cfg.x_scale.transform(p[0]))
+            .filter(|x| x.is_finite())
+            .collect();
+        let bin_count = histogram_bin_count(xs.len(), avail.width());
+        let bin_w = (bx1 - bx0) / bin_count as f64;
+        let counts = histogram_counts(&xs, (bx0, bx1), bin_count);
         let max_count = counts.iter().max().copied().unwrap_or(1).max(1);
         let bars: Vec<Bar> = counts
             .iter()
             .enumerate()
             .map(|(i, &c)| {
-                let center = x0 + (i as f64 + 0.5) * bin_w;
+                let center = bx0 + (i as f64 + 0.5) * bin_w;
                 Bar::new(center, c as f64)
             })
             .collect();
@@ -2464,10 +2508,20 @@ fn show_plot(ui: &mut egui::Ui, id: &str, cfg: &PlotCfg, inter: &mut PlotInterac
     };
 
     // Override y-range for histogram: counts from 0 to max count.
-    let (by0, by1) = if matches!(cfg.view, ViewMode::Histogram) {
+    let histogram_view = matches!(cfg.view, ViewMode::Histogram);
+    let (by0, by1) = if histogram_view {
         (0.0, hist_max_count)
     } else {
         (by0, by1)
+    };
+    // Counts are always linear, regardless of the Y channel's transform (which
+    // the detached window may have set to Log, Arcsinh, …). Formatting the
+    // count axis with that transform printed tick labels such as "1.00", "10.0"
+    // for counts 1 and 2 and hid the actual histogram heights.
+    let y_tick_scale = if histogram_view {
+        AxisScale::Linear
+    } else {
+        cfg.y_scale.clone()
     };
 
     // Size the plot to the available UI space instead of a fixed size, so it
@@ -2510,7 +2564,7 @@ fn show_plot(ui: &mut egui::Ui, id: &str, cfg: &PlotCfg, inter: &mut PlotInterac
         })
         .y_axis_formatter(|mark, _range| {
             if cfg.show_numbers {
-                crate::plot::format_tick_with(mark.value, &cfg.y_scale, cfg.notation)
+                crate::plot::format_tick_with(mark.value, &y_tick_scale, cfg.notation)
             } else {
                 String::new()
             }
@@ -2794,10 +2848,13 @@ fn show_plot(ui: &mut egui::Ui, id: &str, cfg: &PlotCfg, inter: &mut PlotInterac
             // Events (dots) or histogram bars.
             if matches!(cfg.view, ViewMode::Histogram) {
                 if let Some(bars) = &hist_bars {
+                    // Full bin width keeps neighbouring bars touching, so
+                    // the histogram reads as one filled distribution instead
+                    // of a row of separated stripes.
                     plot_ui.bar_chart(
                         BarChart::new(bars.clone())
                             .color(cfg.point_color)
-                            .width(hist_bin_w * 0.95),
+                            .width(hist_bin_w),
                     );
                 }
             } else {
@@ -6513,6 +6570,88 @@ impl FlowersApp {
             .collect()
     }
 
+    /// Compact move / rotate / size controls for the selected gate.
+    ///
+    /// The old rows spelled out "Left Right Up Down" and "Shrink Enlarge",
+    /// which made ten wide buttons compete for one line. The compact rotation
+    /// and size glyphs plus tooltips keep every action one click away, and the
+    /// same control strip is shared by the main gate editor and the detached
+    /// window so both behave identically. Returns true when the gate changed.
+    fn gate_transform_ui(&mut self, ui: &mut egui::Ui, p: Palette, gate: usize, step: f64) -> bool {
+        if gate >= self.gates.len() {
+            return false;
+        }
+        let mut changed = false;
+        // Spelled-out directions rather than arrow glyphs: egui's default font
+        // does not include ←/→/↑/↓, and missing glyphs render as empty boxes.
+        ui.label(egui::RichText::new("Move").small().color(p.muted));
+        if tool_button(ui, p, "Left", false)
+            .on_hover_text("Move left")
+            .clicked()
+        {
+            self.nudge_gate(gate, -step, 0.0);
+            changed = true;
+        }
+        if tool_button(ui, p, "Right", false)
+            .on_hover_text("Move right")
+            .clicked()
+        {
+            self.nudge_gate(gate, step, 0.0);
+            changed = true;
+        }
+        if tool_button(ui, p, "Up", false)
+            .on_hover_text("Move up")
+            .clicked()
+        {
+            self.nudge_gate(gate, 0.0, step);
+            changed = true;
+        }
+        if tool_button(ui, p, "Down", false)
+            .on_hover_text("Move down")
+            .clicked()
+        {
+            self.nudge_gate(gate, 0.0, -step);
+            changed = true;
+        }
+        ui.separator();
+        ui.label(egui::RichText::new("Rotate").small().color(p.muted));
+        if tool_button(ui, p, "↺", false)
+            .on_hover_text("Rotate 5° counter-clockwise")
+            .clicked()
+        {
+            let c = self.gates[gate].kind.center();
+            self.rotate_gate(gate, c, (-5.0f64).to_radians());
+            changed = true;
+        }
+        if tool_button(ui, p, "↻", false)
+            .on_hover_text("Rotate 5° clockwise")
+            .clicked()
+        {
+            let c = self.gates[gate].kind.center();
+            self.rotate_gate(gate, c, (5.0f64).to_radians());
+            changed = true;
+        }
+        ui.separator();
+        ui.label(egui::RichText::new("Size").small().color(p.muted));
+        if tool_button(ui, p, "−", false)
+            .on_hover_text("Shrink the gate by 10%")
+            .clicked()
+        {
+            let c = self.gates[gate].kind.center();
+            self.scale_gate(gate, c, 0.9);
+            changed = true;
+        }
+        if tool_button(ui, p, "+", false)
+            .on_hover_text("Enlarge the gate by 10%")
+            .clicked()
+        {
+            let c = self.gates[gate].kind.center();
+            self.scale_gate(gate, c, 1.1);
+            changed = true;
+        }
+        changed
+    }
+
     /// Controls for the detached population window. Mirrors the main window so
     /// every plotting feature (axes, scales, ranges, colour, view, gating and
     /// gate manipulation) is available there too.
@@ -6616,8 +6755,7 @@ impl FlowersApp {
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("Options").small().color(p.muted));
             for tab in PopoutTab::ALL {
-                if ui
-                    .selectable_label(st.tab == tab, tab.label())
+                if tool_button(ui, p, tab.label(), st.tab == tab)
                     .on_hover_text(match tab {
                         PopoutTab::Plot => "Channels and the visible event count",
                         PopoutTab::Axes => "Scales, transforms and fit buttons",
@@ -6881,49 +7019,7 @@ impl FlowersApp {
                     let step = span * 0.02;
                     ui.add_space(4.0);
                     toolbar_group(ui, p, "Transform", |ui| {
-                        let mut t = false;
-                        ui.label(egui::RichText::new("Move").small().color(p.muted));
-                        if tool_button(ui, p, "Left", false).clicked() {
-                            self.nudge_gate(gi, -step, 0.0);
-                            t = true;
-                        }
-                        if tool_button(ui, p, "Right", false).clicked() {
-                            self.nudge_gate(gi, step, 0.0);
-                            t = true;
-                        }
-                        if tool_button(ui, p, "Up", false).clicked() {
-                            self.nudge_gate(gi, 0.0, step);
-                            t = true;
-                        }
-                        if tool_button(ui, p, "Down", false).clicked() {
-                            self.nudge_gate(gi, 0.0, -step);
-                            t = true;
-                        }
-                        ui.separator();
-                        ui.label(egui::RichText::new("Rotate").small().color(p.muted));
-                        if tool_button(ui, p, "−5°", false).clicked() {
-                            let c = self.gates[gi].kind.center();
-                            self.rotate_gate(gi, c, (-5.0f64).to_radians());
-                            t = true;
-                        }
-                        if tool_button(ui, p, "+5°", false).clicked() {
-                            let c = self.gates[gi].kind.center();
-                            self.rotate_gate(gi, c, (5.0f64).to_radians());
-                            t = true;
-                        }
-                        ui.separator();
-                        ui.label(egui::RichText::new("Scale").small().color(p.muted));
-                        if tool_button(ui, p, "Shrink", false).clicked() {
-                            let c = self.gates[gi].kind.center();
-                            self.scale_gate(gi, c, 0.9);
-                            t = true;
-                        }
-                        if tool_button(ui, p, "Enlarge", false).clicked() {
-                            let c = self.gates[gi].kind.center();
-                            self.scale_gate(gi, c, 1.1);
-                            t = true;
-                        }
-                        if t {
+                        if self.gate_transform_ui(ui, p, gi, step) {
                             self.recompute_populations();
                         }
                     });
@@ -8005,22 +8101,16 @@ impl FlowersApp {
     }
 
     /// The interactive layout canvas (drag to move, corner to resize).
-    fn layout_canvas(&mut self, ui: &mut egui::Ui, p: Palette) {
-        let canvas_size = egui::vec2(920.0, 560.0);
+    ///
+    /// `canvas_height` is passed in by the window so the canvas fills the
+    /// available editor height instead of leaving a large dead band under a
+    /// fixed 560 px sheet.
+    fn layout_canvas(&mut self, ui: &mut egui::Ui, p: Palette, canvas_height: f32) {
+        let canvas_size = egui::vec2(920.0, canvas_height.max(560.0));
         let (response, painter) = ui.allocate_painter(canvas_size, egui::Sense::click_and_drag());
         let origin = response.rect.min;
         let bg = p.soft;
         painter.rect_filled(response.rect, 4.0_f32, bg);
-        if self.layout_panels.is_empty() {
-            // The blank canvas used to look broken. Say what to do next.
-            painter.text(
-                response.rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "No panels yet — use + Current plot or + Detached plot above.",
-                egui::FontId::proportional(13.0),
-                p.muted,
-            );
-        }
 
         let pointer = ui.input(|i| i.pointer.interact_pos());
         let down = ui.input(|i| i.pointer.primary_down());
@@ -8204,6 +8294,15 @@ impl FlowersApp {
             .and_then(|i| self.gates.get(i))
             .map(|g| format!("Population: {}", g.name))
             .unwrap_or_else(|| "Population".to_string());
+        // Keep the whole tool window on screen on laptop displays. The old
+        // fixed 900x680 default plus the title bar ran past the bottom of an
+        // 800 px-tall screen, so the plot footer and resize corner were
+        // unreachable until the user manually resized the window.
+        let screen = ctx.screen_rect().size();
+        let default_size = egui::vec2(
+            (screen.x - 180.0).clamp(640.0, 960.0),
+            (screen.y - 170.0).clamp(460.0, 700.0),
+        );
         let response = egui::Window::new(title)
             .id(egui::Id::new(("popout_window", idx)))
             .open(&mut open)
@@ -8212,7 +8311,11 @@ impl FlowersApp {
             // screenshots (and fast interactions) look like the panel was
             // translucent for the first few frames.
             .fade_in(false)
-            .default_size([900.0, 680.0])
+            .default_size(default_size)
+            .max_size(egui::vec2(
+                (screen.x - 40.0).max(480.0),
+                (screen.y - 80.0).max(360.0),
+            ))
             .show(ctx, |ui| {
                 card_frame(p).show(ui, |ui| {
                     let Some(i) = gate_idx else {
@@ -8396,15 +8499,22 @@ impl FlowersApp {
         let mut open = self.layout_open;
         // Keep the editor on screen on smaller displays; it is resizable.
         let screen = ctx.screen_rect().size();
+        // Leave a margin for the title bar and the window edges on an 800 px
+        // display; the old screen-minus-40 default let the canvas grow past the
+        // bottom of the screen, hiding the resize corner.
         let default_size = egui::vec2(
             (screen.x - 40.0).clamp(900.0, 1240.0),
-            (screen.y - 40.0).clamp(600.0, 760.0),
+            (screen.y - 100.0).clamp(600.0, 720.0),
         );
         egui::Window::new("Layout Editor")
             .open(&mut open)
             .resizable(true)
             .fade_in(false)
             .default_size(default_size)
+            .max_size(egui::vec2(
+                (screen.x - 40.0).max(720.0),
+                (screen.y - 80.0).max(480.0),
+            ))
             .show(ctx, |ui| {
                 card_frame(p).show(ui, |ui| {
                     // ---- Toolbar: Add / Arrange / Export ----
@@ -8562,6 +8672,7 @@ impl FlowersApp {
                         // Leave room for the 276 px inspector on narrow windows
                         // so the canvas scrolls instead of hiding it.
                         let canvas_width = (ui.available_width() - 292.0).max(360.0);
+                        let canvas_height = (ui.available_height() - 8.0).max(560.0);
                         ui.allocate_ui_with_layout(
                             egui::vec2(canvas_width, ui.available_height()),
                             egui::Layout::top_down(egui::Align::Min),
@@ -8570,7 +8681,7 @@ impl FlowersApp {
                                     .id_salt("layout_canvas_scroll")
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
-                                        self.layout_canvas(ui, p);
+                                        self.layout_canvas(ui, p, canvas_height);
                                     });
                             },
                         );
@@ -8974,7 +9085,9 @@ fn gate_tree_ui(
                         ui.close_menu();
                         actions.push(TreeAction::Remove(node));
                     }
-                });
+                })
+                .response
+                .on_hover_text("Gate actions: open detached window or delete");
                 ui.label(
                     egui::RichText::new(format!("{count}"))
                         .small()
@@ -9630,8 +9743,12 @@ impl FlowersApp {
                             }
 
                             let columns = profiles.len() + 2;
+                            // Fill the space that is actually left inside the
+                            // window. The old screen-height fraction ignored
+                            // the header/filters and pushed the last rows below
+                            // the window edge on 800 px-tall displays.
                             let table_height =
-                                (ui.ctx().screen_rect().height() * 0.52).clamp(200.0, 520.0);
+                                (ui.available_height() - 16.0).clamp(160.0, 520.0);
                             // Spread the columns across the window, but keep a
                             // sane minimum: using the full available width here
                             // fed back into the window's auto-size and made the
@@ -10059,23 +10176,43 @@ impl FlowersApp {
                     // toolbar also shows what is already open.
                     ui.add_space(4.0);
                     toolbar_group(ui, p, "Tools", |ui| {
+                        // The highlighted button is the window that is already
+                        // open. Clicking it again hides it, so this group works
+                        // like a row of tabs and never leaves the user guessing
+                        // why a button does nothing.
                         if tool_button(ui, p, "Statistics", self.stats_panel_open)
-                            .on_hover_text("Open the statistics panel")
+                            .on_hover_text(if self.stats_panel_open {
+                                "Hide the statistics panel"
+                            } else {
+                                "Open the statistics panel"
+                            })
                             .clicked()
                         {
-                            self.open_stats_panel();
+                            if self.stats_panel_open {
+                                self.stats_panel_open = false;
+                            } else {
+                                self.open_stats_panel();
+                            }
                         }
                         if tool_button(ui, p, "Table", self.table_open)
-                            .on_hover_text("Open the statistics table editor")
+                            .on_hover_text(if self.table_open {
+                                "Hide the statistics table editor"
+                            } else {
+                                "Open the statistics table editor"
+                            })
                             .clicked()
                         {
-                            self.table_open = true;
+                            self.table_open = !self.table_open;
                         }
                         if tool_button(ui, p, "Layout", self.layout_open)
-                            .on_hover_text("Open the figure layout editor")
+                            .on_hover_text(if self.layout_open {
+                                "Hide the figure layout editor"
+                            } else {
+                                "Open the figure layout editor"
+                            })
                             .clicked()
                         {
-                            self.layout_open = true;
+                            self.layout_open = !self.layout_open;
                         }
                     });
                 });
@@ -10321,7 +10458,21 @@ impl FlowersApp {
                             });
 
                         ui.add_space(8.0);
-                        section_label(ui, p, "Axis scales");
+                        // Put the single Fit action in the section heading
+                        // instead of leaving a lone button between unrelated
+                        // rows.
+                        let mut fit_axes = false;
+                        ui.horizontal(|ui| {
+                            section_label(ui, p, "Axis scales");
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    fit_axes = secondary_button(ui, p, "Fit axes")
+                                        .on_hover_text("Fit both ranges to the data")
+                                        .clicked();
+                                },
+                            );
+                        });
                         let x_action = axis_scale_row(ui, "main", "X", &mut self.x_scale);
                         let y_action = axis_scale_row(ui, "main", "Y", &mut self.y_scale);
                         if x_action == AxisAction::Rescale || y_action == AxisAction::Rescale {
@@ -10330,12 +10481,7 @@ impl FlowersApp {
                             self.auto_x();
                             self.auto_y();
                         }
-                        // One Fit button for both axes, instead of a duplicate
-                        // button on each row that both did the same thing.
-                        if secondary_button(ui, p, "Fit axes")
-                            .on_hover_text("Fit both ranges to the data")
-                            .clicked()
-                        {
+                        if fit_axes {
                             self.auto_x();
                             self.auto_y();
                         }
@@ -11045,61 +11191,7 @@ impl FlowersApp {
                             toolbar_group(ui, p, "Transform", |ui| {
                                 let step =
                                     (self.x_range.1 - self.x_range.0).abs().max(1.0) * 0.02;
-                                ui.label(egui::RichText::new("Move").small().color(p.muted));
-                                let mut t = false;
-                                if tool_button(ui, p, "Left", false)
-                                    .on_hover_text("Move left")
-                                    .clicked()
-                                {
-                                    self.nudge_gate(i, -step, 0.0);
-                                    t = true;
-                                }
-                                if tool_button(ui, p, "Right", false)
-                                    .on_hover_text("Move right")
-                                    .clicked()
-                                {
-                                    self.nudge_gate(i, step, 0.0);
-                                    t = true;
-                                }
-                                if tool_button(ui, p, "Up", false)
-                                    .on_hover_text("Move up")
-                                    .clicked()
-                                {
-                                    self.nudge_gate(i, 0.0, step);
-                                    t = true;
-                                }
-                                if tool_button(ui, p, "Down", false)
-                                    .on_hover_text("Move down")
-                                    .clicked()
-                                {
-                                    self.nudge_gate(i, 0.0, -step);
-                                    t = true;
-                                }
-                                ui.separator();
-                                ui.label(egui::RichText::new("Rotate").small().color(p.muted));
-                                if tool_button(ui, p, "−5°", false).clicked() {
-                                    let c = self.gates[i].kind.center();
-                                    self.rotate_gate(i, c, (-5.0f64).to_radians());
-                                    t = true;
-                                }
-                                if tool_button(ui, p, "+5°", false).clicked() {
-                                    let c = self.gates[i].kind.center();
-                                    self.rotate_gate(i, c, (5.0f64).to_radians());
-                                    t = true;
-                                }
-                                ui.separator();
-                                ui.label(egui::RichText::new("Scale").small().color(p.muted));
-                                if tool_button(ui, p, "Shrink", false).clicked() {
-                                    let c = self.gates[i].kind.center();
-                                    self.scale_gate(i, c, 0.9);
-                                    t = true;
-                                }
-                                if tool_button(ui, p, "Enlarge", false).clicked() {
-                                    let c = self.gates[i].kind.center();
-                                    self.scale_gate(i, c, 1.1);
-                                    t = true;
-                                }
-                                if t {
+                                if self.gate_transform_ui(ui, p, i, step) {
                                     self.recompute_populations();
                                 }
                             });
@@ -12225,6 +12317,100 @@ mod tests {
         let mut unchanged = (0.0, 10.0);
         adjust_axis_bound(&mut unchanged, &AxisScale::Linear, true, 0.0);
         assert_eq!(unchanged, (0.0, 10.0));
+    }
+
+    #[test]
+    fn histogram_bins_adapt_to_the_population_size() {
+        // A detached window can hold only a few dozen events. One bin per
+        // screen pixel (the old behaviour) left nearly every bin at 0 or 1,
+        // so the plot read as a comb of hairlines. The bin count must follow
+        // the event count instead.
+        assert_eq!(histogram_bin_count(0, 800.0), 16);
+        let small = histogram_bin_count(50, 800.0);
+        assert!((8..=32).contains(&small), "small-population bins: {small}");
+        let medium = histogram_bin_count(131, 800.0);
+        let large = histogram_bin_count(50_000, 800.0);
+        assert!(medium >= small && large > medium);
+        assert!(large <= 256);
+
+        // 131 events spread over the bins must produce visible bars, not a
+        // handful of single-event spikes.
+        let xs: Vec<f64> = (0..131).map(|i| i as f64).collect();
+        let counts = histogram_counts(&xs, (0.0, 130.0), medium);
+        assert_eq!(counts.iter().sum::<usize>(), 131);
+        assert!(
+            counts.iter().max().copied().unwrap_or(0) >= 3,
+            "histogram bars are too sparse: {counts:?}"
+        );
+    }
+
+    #[test]
+    fn histogram_bins_are_computed_in_transformed_space() {
+        // Log-spaced events transformed to log10 space must cover every bin
+        // evenly. Binning raw values would bunch them all in the first bins.
+        let transformed: Vec<f64> = (0..1000).map(|i| 9.0 * i as f64 / 999.0).collect();
+        let counts = histogram_counts(&transformed, (0.0, 9.0), 18);
+        assert_eq!(counts.iter().sum::<usize>(), transformed.len());
+        assert_eq!(
+            counts.iter().filter(|&&count| count > 0).count(),
+            counts.len(),
+            "all transformed bins should hold events: {counts:?}"
+        );
+    }
+
+    fn displayed_texts(output: &egui::FullOutput) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn axis_adjust_menu_label_has_no_internal_id_marker() {
+        // egui has no `##` label syntax, so the old
+        // `Adjust##{axis}_range` menu title was painted literally. Both axis
+        // rows must still get distinct menu ids (via push_id) without leaking
+        // internal markers into the visible text.
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(500.0, 300.0),
+            )),
+            ..Default::default()
+        };
+        let mut x_range = (0.0, 10.0);
+        let mut y_range = (0.0, 10.0);
+        let scale = AxisScale::Linear;
+        let output = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let palette = Palette::for_theme(Theme::Dark);
+                axis_range_row(ui, palette, "X", &mut x_range, &scale, (0.0, 10.0));
+                axis_range_row(ui, palette, "Y", &mut y_range, &scale, (0.0, 10.0));
+            });
+        });
+        let texts = displayed_texts(&output);
+        assert!(
+            !texts.iter().any(|text| text.contains("##")),
+            "an internal id marker leaked into a visible label: {texts:?}"
+        );
+        assert_eq!(
+            texts.iter().filter(|text| *text == "Adjust").count(),
+            2,
+            "both axis rows should show a plain Adjust button: {texts:?}"
+        );
     }
 
     #[test]

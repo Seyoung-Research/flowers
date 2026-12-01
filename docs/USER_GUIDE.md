@@ -116,10 +116,9 @@ The main header shows whether the current sample is compensated.
 
 Open **Axis options** in the left sidebar:
 
-- **X scale / Y scale**: Choose **Linear** or **Log** (base-10) as the primary
-  scales. Any other transform (Arcsinh, Biexponential, Logicle, Hyperlog, RobustLog,
-  Miltenyi, or a lookup table) is available under the **Advanced options**
-  submenu.
+- **X scale / Y scale**: Pick a transform from each axis dropdown. The list
+  contains Linear, Log, Arcsinh, Biexponential, Logicle, Hyperlog, RobustLog,
+  Miltenyi, and lookup-table options in one place.
 - **X range / Y range**: Set the visible window.
   - Large values are shown in **scientific notation** (e.g. `5.300871e6`) so
     10⁷-scale numbers stay short and readable.
@@ -128,16 +127,13 @@ Open **Axis options** in the left sidebar:
     pixel.
   - **Click** a value to type an exact number. Both plain (`250000`) and
     scientific (`2.5e5`, `1e7`) input are accepted.
-- **− / +** buttons: In a detached window, each axis shows an always-visible
-  **Min** and **Max** row. Every bound has its own **−** and **+** button, so
-  the minimum and the maximum can be adjusted independently (for example, to
-  tighten the window around a population). The buttons move the bound by 5 % of
-  the visible span; on a log axis the step is even in decades. The **Advanced
-  options (X/Y)** dropdown still contains the remaining transforms plus the zoom
-  buttons, which widen/narrow the whole range about its centre, similar to FlowJo.
-- **Auto**: Click **Auto** next to an axis to fit it to the data. Changing the X
-  or Y channel in a detached window also refits both axes automatically, so a
-  channel with a different scale is visible immediately.
+  - Open **Fine-tune axis ranges** for independent min/max steppers and
+    whole-range zoom.
+- **Fit axes**: sits in the **Axis scales** heading and fits both ranges to the
+  data. In a detached window the same action is on the **Axes** tab, where each
+  bound also has its own **−** and **+** button. Changing the X or Y channel
+  refits both axes automatically, so a channel with a different scale is visible
+  immediately.
 
 Axis tick labels use compact scientific notation for large values (e.g. `7e4`
 instead of `70000`) so they do not collide with the axis title.
@@ -162,10 +158,14 @@ Open **Point & view options** in the left sidebar:
 Select **Histogram** from the **View** options. The plot shows a histogram of
 the currently selected X-axis channel:
 
-- X-axis: the selected parameter.
-- Y-axis: event count per bin.
-- Bins are sized to roughly one plot pixel, so peaks are smooth rather than
-  blocky; exported SVG histograms use 400 bins.
+- X-axis: the selected parameter, using its current transform (linear, log,
+  arcsinh, …).
+- Y-axis: event count per bin. Counts are always linear, even when the Y
+  channel uses a different scale.
+- The bin count follows the number of events, so small populations (common in
+  detached windows) still show a readable distribution instead of a few
+  single-event spikes. Bars are contiguous; exported SVG histograms use 400
+  bins.
 
 This view is available in both the main window and detached population windows.
 
@@ -264,9 +264,8 @@ Gates are organised in a tree shown in the right panel:
 - Select a gate in the tree to view and edit its details in the bottom panel.
 - Use the **Parent** dropdown to re-parent a gate (only earlier gates are
   offered, keeping the hierarchy acyclic).
-- Click **↗** to open the gate's population in a detached window.
-- Click **✖** to delete a gate (children are re-parented to the deleted gate's
-  parent).
+- Click the **⋯** button on a gate row for **Open detached window** and
+  **Delete gate** (children are re-parented to the deleted gate's parent).
 
 Gates are listed in draw order; gates created later are drawn on top of earlier
 ones, and a gate with a later sibling is marked **`[overlapped]`** in the tree.
@@ -284,28 +283,32 @@ gates show both.
 ## Detached Population Windows
 
 1. Select a gate in the tree.
-2. Click **Open detached window** (or click **↗** next to the gate in the tree).
+2. Click **⋯ → Open detached window** (or **Open detached** in the Gate editor,
+   or **Detached** in the Population card).
 3. A new window opens showing only that population's events.
 
-The detached window has the full plotting and gating toolkit:
+The detached window keeps its controls in a compact strip grouped by purpose:
 
-- X/Y parameter selection — changing a channel refits both axes automatically
-- **Log**, **Linear**, and **Advanced options** per axis. The dropdown holds the
-  remaining transforms and zoom buttons. The range editor and independent
-  **− / +** buttons for the **minimum** and **maximum** sit directly below each
-  axis, so they are always visible without opening the dropdown.
-- Dot colour and gradient
-- Dots / Contour / Histogram view
-- Gate drawing and manipulation on the population
-- **Gates on this plot** list: when several gates overlap, pick the one you want
-  from this hierarchy list and then drag it or use the arrow buttons. A quadrant
-  or bilinear gate is placed wherever you **click** on the plot.
-- An **Add this plot to layout** button that sends the detached view straight
-  into the [Layout Editor](#layout-editor)
+- **Sample** — **Prev** / **Next** switches the active sample.
+- **Population** — the **Navigate** menu jumps to the parent, first child or
+  next sibling in the gate hierarchy.
+- **Window** — **Add to layout**, and **More → Duplicate this window**.
+- **Options** — four tabs keep the plot visible:
+  - **Plot** — X/Y channel pickers and **Swap X / Y**.
+  - **Axes** — scale pickers, independent min/max steppers, and **Fit axes**.
+  - **Style** — dot colour, density gradient, view mode and density map.
+  - **Gating** — the gate tool, **+ Add**, and the **Gates on this plot** list.
+    Pick an overlapping gate there, then drag it on the plot or use the
+    **Transform** row (Move / Rotate / Size).
 
-Use **All populations** in the top bar to see every gate as a plot in the main
-window instead of opening a detached window for each one. Click a thumbnail to
-select that population; **Open** still opens the full detached window.
+Changing a channel refits both axes automatically. A quadrant or bilinear gate
+is placed wherever you **click** on the plot. **Add to layout** sends the
+detached view straight into the [Layout Editor](#layout-editor).
+
+Use **All populations grid** under **View** to see every gate as a plot in the
+main window instead of opening a detached window for each one. Click a
+thumbnail to select that population; **Open** still opens the full detached
+window.
 
 Close the window to return to the main view.
 
@@ -476,8 +479,9 @@ cargo run -- mask data/D1_WT.fcs MyMask mask.txt
 
 ## Statistics Panel
 
-Open **Statistics Panel…** from the top bar (grouped with **Table Editor…** and
-**Layout Editor**). The panel has two parts:
+Click **Statistics** in the top **Tools** group (next to **Table** and
+**Layout**). The highlighted tool button shows which window is already open;
+click it again to hide that window. The panel has two parts:
 
 1. **Statistic sets** — reusable lists of statistics. **Add statistic set**
    creates a ready-made **Basic** set the first time (count, percentages, mean,
@@ -495,13 +499,15 @@ CSV** writes the computed values.
 
 ## Table Editor
 
-Open **Table Editor…** from the top bar (next to **Statistics Panel…** and
-**Layout Editor**) to review the computed statistics as a table and export them.
+Click **Table** in the top **Tools** group. The active **Table** button is
+highlighted while the window is open.
 
-- The table shows one row per statistic for the current population (or all
-  events when no gate is selected): parameter, statistic name, and value.
-- **Export statistics CSV** writes the full statistics table (all loaded samples
-  and populations) to a CSV file.
+- Each row is a parameter/statistic pair; each population is a column, with its
+  event count under the population name.
+- **Show** chooses **All populations** or just the **Selected population**.
+- **Parameter** narrows the table to one channel.
+- **Export CSV…** writes exactly the rows currently shown.
+- **Close** (or the window's X) hides the editor.
 
 Use the [Statistics Panel](#statistics-panel) to add, edit, and manage statistic
 sets; the table editor reflects the currently computed rows.
@@ -513,17 +519,20 @@ sets; the table editor reflects the currently computed rows.
 The layout editor lets you arrange plots on a free-form canvas (like
 Photoshop) before exporting a multi-panel figure.
 
-1. Click **Layout Editor** from the top menu bar.
-2. Add panels:
-   - **Add main plot**: adds the main window's plot as a panel.
-   - **Add detached plot**: adds the open detached population window's view.
-   - **Add this plot to layout** (inside a detached window): adds that
-     population's view without leaving the window.
-3. Drag panels to move them; drag the corner handle to resize.
-4. Use **Tile** to arrange panels in a grid, **Bring to front** to reorder, and
-   **Delete** to remove a panel. **Columns** controls how many columns **Tile**
-   uses.
-5. Export as **SVG…** or **Image…** (PNG/JPEG/TIFF).
+1. Click **Layout** in the top **Tools** group.
+2. Add panels with the **Add panel** group:
+   - **+ Current plot** adds the main window's plot.
+   - **+ Detached plot** adds the focused detached population window's view.
+   - **Add to layout** inside a detached window does the same without leaving
+     that window.
+3. Drag panels to move them; drag the teal corner handle to resize.
+4. Use the **Arrange** group: **Tile** builds a grid, **Grid cols** sets its
+   column count, **Front** reorders the selected panel, and **Delete** removes
+   it. **More → Clear all panels** starts over.
+5. Select a panel to edit its title, title size, and X/Y axis label text, size,
+   rotation, font and colour in the **Inspector** on the right.
+6. Use the **Export** group: **SVG…** or **Image…** (PNG/JPEG/TIFF) plus the
+   **Scale ×** value.
 
 Each panel shows:
 
